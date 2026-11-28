@@ -1015,10 +1015,10 @@ export const SalesPage = () => {
                         <tr key={sl._id}>
                           <td>
                             <div style={{ fontWeight: '700', color: '#111827' }}>
-                              {sl.customerName || sl.leadId?.name || 'Allotted Buyer'}
+                              {sl.name || sl.customerName || sl.leadId?.name || 'Allotted Buyer'}
                             </div>
                             <div style={{ fontSize: '0.72rem', color: '#4b5563' }}>
-                              {sl.customerPhone || sl.leadId?.phone || 'Phone on file'}
+                              {sl.mobileNo || sl.customerPhone || sl.leadId?.mobileNo || sl.leadId?.phone || 'Phone on file'}
                             </div>
                             <div style={{ fontSize: '0.7rem', color: '#17652f', fontWeight: '700', marginTop: '2px' }}>
                               {sl.applicationNo || `ALLOT-${sl._id.slice(-6).toUpperCase()}`}
@@ -1028,10 +1028,10 @@ export const SalesPage = () => {
                           <td>
                             <div style={{ fontWeight: '700', color: '#111827', display: 'flex', alignItems: 'center', gap: '4px' }}>
                               <Building2 size={12} color="#17652f" />
-                              {sl.flatId?.unitNumber || sl.flatNumber || 'Flat 101'}
+                              {sl.flatId?.flatNumber || sl.flatId?.unitNumber || sl.flatNumber || 'Flat 101'}
                             </div>
                             <div style={{ fontSize: '0.72rem', color: '#4b5563' }}>
-                              {sl.projectId?.name || 'Krishna Valley Phase 1'}
+                              {sl.projectId?.projectName || sl.projectId?.name || 'Krishna Valley Resorts'}
                             </div>
                           </td>
 
