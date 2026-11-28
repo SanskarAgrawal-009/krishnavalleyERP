@@ -148,10 +148,16 @@ export const ManualRentalEntryModal = ({
       const flatTower = (f.tower || f.buildingName || '').toLowerCase().trim();
       if (flatTower && tName && flatTower === tName) return true;
       if (tName.includes('tower b') || tName === 'b') {
-        return (f.flatNumber || '').toUpperCase().startsWith('B-');
+        return /^[Bb][\s\-_]/.test(f.flatNumber || '');
+      }
+      if (tName.includes('tower c') || tName === 'c') {
+        return /^[Cc][\s\-_]/.test(f.flatNumber || '');
+      }
+      if (tName.includes('j tower') || tName.includes('tower j') || tName === 'j') {
+        return /^[Jj][\s\-_]/.test(f.flatNumber || '');
       }
       if (tName.includes('tower a') || tName === 'a') {
-        return !((f.flatNumber || '').toUpperCase().startsWith('B-'));
+        return !/^[BbCcJj][\s\-_]/.test(f.flatNumber || '');
       }
       return false;
     });
@@ -454,8 +460,10 @@ export const ManualRentalEntryModal = ({
                 const tName = (f.tower || f.buildingName || '').toLowerCase().trim();
                 const myName = (tower.name || '').toLowerCase().trim();
                 if (tName && myName && tName === myName) return true;
-                if (myName.includes('tower b') || myName === 'b') return (f.flatNumber || '').toUpperCase().startsWith('B-');
-                if (myName.includes('tower a') || myName === 'a') return !((f.flatNumber || '').toUpperCase().startsWith('B-'));
+                if (myName.includes('tower b') || myName === 'b') return /^[Bb][\s\-_]/.test(f.flatNumber || '');
+                if (myName.includes('tower c') || myName === 'c') return /^[Cc][\s\-_]/.test(f.flatNumber || '');
+                if (myName.includes('j tower') || myName.includes('tower j') || myName === 'j') return /^[Jj][\s\-_]/.test(f.flatNumber || '');
+                if (myName.includes('tower a') || myName === 'a') return !/^[BbCcJj][\s\-_]/.test(f.flatNumber || '');
                 return false;
               }).length;
 

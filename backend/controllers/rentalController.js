@@ -139,18 +139,18 @@ export const getActiveRentals = async (req, res) => {
       }
       const netAmount = rentAmount - tdsAmount;
 
-      const tenureMonths = Number(rental.tenureMonths || 36);
+      const tenureMonths = rental.tenureMonths === null ? 0 : Number(rental.tenureMonths || 36);
       const rawStart = rental.startDate || registryDate;
       const startDate = parseAnyDate(rawStart);
       const rawEnd = rental.endDate;
-      const endDate = rawEnd ? parseAnyDate(rawEnd) : calculateEndDate(startDate, tenureMonths);
+      const endDate = rawEnd ? parseAnyDate(rawEnd) : (tenureMonths > 0 ? calculateEndDate(startDate, tenureMonths) : null);
 
-      const totalCommitment = (rentAmount * tenureMonths);
+      const totalCommitment = tenureMonths > 0 ? (rentAmount * tenureMonths) : 0;
       const totalPaid = Number(rental.totalDisbursedToOwner) || 0;
       const amountOutstanding = Math.max(0, totalCommitment - totalPaid);
 
       const paidMonthsCount = rentAmount > 0 ? Math.round(totalPaid / rentAmount) : 0;
-      const remainingMonths = Math.max(0, tenureMonths - paidMonthsCount);
+      const remainingMonths = tenureMonths > 0 ? Math.max(0, tenureMonths - paidMonthsCount) : 0;
 
       return {
         _id: flat._id,
@@ -161,7 +161,7 @@ export const getActiveRentals = async (req, res) => {
         status: flat.status,
         projectName: flat.projectId?.projectName || 'Krishna Valley Resorts',
         projectId: flat.projectId?._id ? String(flat.projectId._id) : String(flat.projectId || ''),
-        tower: flat.tower || (/^[Bb][\s\-_]/.test(flat.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(flat.flatNumber) ? 'Tower C' : 'Tower A'),
+        tower: flat.tower || (/^[Bb][\s\-_]/.test(flat.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(flat.flatNumber) ? 'Tower C' : /^[Jj][\s\-_]/.test(flat.flatNumber) ? 'J Tower' : 'Tower A'),
         // Table 1 Specific Columns
         ownerName,
         ownerMobile,
@@ -242,7 +242,7 @@ export const getActiveRentals = async (req, res) => {
       },
       meta: {
         projects: projectsList,
-        towers: Array.from(new Set(projectsList.flatMap((p) => p.towers).concat(['Tower A', 'Tower B', 'Tower C']))).sort()
+        towers: Array.from(new Set(projectsList.flatMap((p) => p.towers).concat(['Tower A', 'Tower B', 'Tower C', 'J Tower']))).sort()
       }
     });
   } catch (error) {
@@ -322,7 +322,7 @@ export const getPreviousOwnersHistory = async (req, res) => {
           floor: flat.floor,
           projectName: flat.projectId?.projectName || 'Krishna Valley Resorts',
           projectId: flat.projectId?._id ? String(flat.projectId._id) : String(flat.projectId || ''),
-          tower: flat.tower || (/^[Bb][\s\-_]/.test(flat.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(flat.flatNumber) ? 'Tower C' : 'Tower A'),
+          tower: flat.tower || (/^[Bb][\s\-_]/.test(flat.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(flat.flatNumber) ? 'Tower C' : /^[Jj][\s\-_]/.test(flat.flatNumber) ? 'J Tower' : 'Tower A'),
           // Table 2 Columns
           sequenceLabel,
           sequenceIndex: idx + 1,
@@ -1869,7 +1869,7 @@ export const getCustomerRentalLedgers = async (req, res) => {
       const ownerBank = linkedCustomer.bankDetails || linkedCustomer.ownerDetails?.bankDetails || owner.bankDetails || {};
 
       const registryDate = rental.mouDate || flat.salesDetails?.agreementDate || owner.ownershipStartDate || null;
-      const tenureMonths = Number(rental.tenureMonths || 36);
+      const tenureMonths = rental.tenureMonths === null ? 0 : Number(rental.tenureMonths || 36);
       const grossRent = Number(rental.guaranteedMonthlyRent || 0);
       const applyTds = rental.applyTds !== false;
       const tdsMode = rental.tdsMode || 'percentage';
@@ -1926,7 +1926,7 @@ export const getCustomerRentalLedgers = async (req, res) => {
         bhkType: flat.bhkType,
         projectName: flat.projectId?.projectName || 'Krishna Valley Resorts',
         projectId: flat.projectId?._id ? String(flat.projectId._id) : String(flat.projectId || ''),
-        tower: flat.tower || (/^[Bb][\s\-_]/.test(flat.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(flat.flatNumber) ? 'Tower C' : 'Tower A'),
+        tower: flat.tower || (/^[Bb][\s\-_]/.test(flat.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(flat.flatNumber) ? 'Tower C' : /^[Jj][\s\-_]/.test(flat.flatNumber) ? 'J Tower' : 'Tower A'),
         ownerName,
         ownerMobile,
         ownerEmail,
@@ -2020,7 +2020,7 @@ export const autoGeneratePassbookFromRegister = async (req, res) => {
       const rental = flat.rentalDetails || {};
       const owner = flat.currentOwner || {};
       const registryDate = rental.mouDate || flat.salesDetails?.agreementDate || owner.ownershipStartDate || new Date();
-      const tenureMonths = Number(rental.tenureMonths || 36);
+      const tenureMonths = rental.tenureMonths === null ? 0 : Number(rental.tenureMonths || 36);
       const grossRent = Number(rental.guaranteedMonthlyRent || 0);
       const applyTds = rental.applyTds !== false;
       const tdsMode = rental.tdsMode || 'percentage';

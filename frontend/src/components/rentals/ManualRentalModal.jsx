@@ -342,8 +342,10 @@ export const ManualRentalModal = ({ isOpen, onClose, onSubmit, contract = null, 
     const tName = (f.tower || f.buildingName || '').toLowerCase().trim();
     const myName = (selectedTowerObj?.buildingName || selectedTowerObj?.name || '').toLowerCase().trim();
     if (tName && myName && tName === myName) return true;
-    if (myName.includes('tower b') || myName === 'b') return (f.flatNumber || '').toUpperCase().startsWith('B-');
-    if (myName.includes('tower a') || myName === 'a') return !((f.flatNumber || '').toUpperCase().startsWith('B-'));
+    if (myName.includes('tower b') || myName === 'b') return /^[Bb][\s\-_]/.test(f.flatNumber || '');
+    if (myName.includes('tower c') || myName === 'c') return /^[Cc][\s\-_]/.test(f.flatNumber || '');
+    if (myName.includes('j tower') || myName.includes('tower j') || myName === 'j') return /^[Jj][\s\-_]/.test(f.flatNumber || '');
+    if (myName.includes('tower a') || myName === 'a') return !/^[BbCcJj][\s\-_]/.test(f.flatNumber || '');
     return false;
   });
 

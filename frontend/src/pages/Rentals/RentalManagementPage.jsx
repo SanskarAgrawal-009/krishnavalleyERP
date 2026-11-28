@@ -320,7 +320,17 @@ export const RentalManagementPage = () => {
     return Array.from(map.values());
   }, [projectsList, activeRentals]);
 
-  // Tower Color System
+  // Tower Inference & Color System
+  const getFlatTower = (r) => {
+    if (!r) return 'Tower A';
+    if (r.tower) return r.tower;
+    const fn = String(r.flatNumber || '');
+    if (/^[Bb][\s\-_]/.test(fn)) return 'Tower B';
+    if (/^[Cc][\s\-_]/.test(fn)) return 'Tower C';
+    if (/^[Jj][\s\-_]/.test(fn)) return 'J Tower';
+    return 'Tower A';
+  };
+
   const getTowerColor = (towerName) => {
     if (/Tower\s*B/i.test(towerName)) {
       return { dot: '#3b82f6', text: '#2563eb', bg: '#eff6ff', border: '#bfdbfe' };
@@ -328,7 +338,7 @@ export const RentalManagementPage = () => {
     if (/Tower\s*C/i.test(towerName)) {
       return { dot: '#f59e0b', text: '#d97706', bg: '#fef3c7', border: '#fde68a' };
     }
-    if (/Tower\s*D/i.test(towerName)) {
+    if (/J\s*Tower|Tower\s*J|Tower\s*D/i.test(towerName)) {
       return { dot: '#8b5cf6', text: '#7c3aed', bg: '#f5f3ff', border: '#ddd6fe' };
     }
     return { dot: '#16a34a', text: '#15803d', bg: '#dcfce7', border: '#bbf7d0' };
@@ -371,8 +381,7 @@ export const RentalManagementPage = () => {
         activeRentals.forEach((r) => {
           const matchesProj = r.projectName === proj.projectName || r.projectId === proj._id;
           if (matchesProj) {
-            const rTower = r.tower || (/^[Bb][\s\-_]/.test(r.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(r.flatNumber) ? 'Tower C' : 'Tower A');
-            towersSet.add(rTower);
+            towersSet.add(getFlatTower(r));
           }
         });
         if (towersSet.size > 0) {
@@ -389,14 +398,14 @@ export const RentalManagementPage = () => {
     });
 
     activeRentals.forEach((r) => {
-      const rTower = r.tower || (/^[Bb][\s\-_]/.test(r.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(r.flatNumber) ? 'Tower C' : 'Tower A');
-      towersSet.add(rTower);
+      towersSet.add(getFlatTower(r));
     });
 
     if (towersSet.size === 0) {
       towersSet.add('Tower A');
       towersSet.add('Tower B');
       towersSet.add('Tower C');
+      towersSet.add('J Tower');
     }
     return Array.from(towersSet).sort();
   }, [availableProjects, selectedProject, activeRentals]);
@@ -409,8 +418,7 @@ export const RentalManagementPage = () => {
         if (!matchesProj) return false;
       }
       if (selectedTower === 'all') return true;
-      const rTower = r.tower || (/^[Bb][\s\-_]/.test(r.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(r.flatNumber) ? 'Tower C' : 'Tower A');
-      return rTower === selectedTower;
+      return getFlatTower(r) === selectedTower;
     });
     const floorsSet = new Set();
     relevantFlats.forEach((r) => {
@@ -429,8 +437,7 @@ export const RentalManagementPage = () => {
       }
       // Tower filter
       if (selectedTower !== 'all') {
-        const rTower = r.tower || (/^[Bb][\s\-_]/.test(r.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(r.flatNumber) ? 'Tower C' : 'Tower A');
-        if (rTower !== selectedTower) return false;
+        if (getFlatTower(r) !== selectedTower) return false;
       }
       // Floor filter
       if (selectedFloor !== 'all') {
@@ -551,8 +558,7 @@ export const RentalManagementPage = () => {
         if (!matchesProj) return false;
       }
       if (selectedTower !== 'all') {
-        const hTower = h.tower || (/^[Bb][\s\-_]/.test(h.flatNumber) ? 'Tower B' : 'Tower A');
-        if (hTower !== selectedTower) return false;
+        if (getFlatTower(h) !== selectedTower) return false;
       }
       if (searchQuery.trim()) {
         const term = searchQuery.toLowerCase().trim();
@@ -1155,7 +1161,7 @@ export const RentalManagementPage = () => {
             padding: '3px 8px',
             borderRadius: '4px'
           }}>
-            {r.tenureMonths} mos
+            {r.tenureMonths ? `${r.tenureMonths} mos` : '—'}
           </span>
         </td>
 
@@ -1793,10 +1799,7 @@ export const RentalManagementPage = () => {
                       fontSize: '0.72rem',
                       fontWeight: 700
                     }}>
-                      {filteredActiveRentals.filter((r) => {
-                        const rt = r.tower || (/^[Bb][\s\-_]/.test(r.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(r.flatNumber) ? 'Tower C' : 'Tower A');
-                        return rt === selectedTower;
-                      }).length}
+                      {filteredActiveRentals.filter((r) => getFlatTower(r) === selectedTower).length}
                     </span>
                   </>
                 ) : (
@@ -1903,8 +1906,7 @@ export const RentalManagementPage = () => {
                     const colors = getTowerColor(tName);
                     const count = activeRentals.filter((r) => {
                       if (selectedProject !== 'all' && r.projectName !== selectedProject && r.projectId !== selectedProject) return false;
-                      const rt = r.tower || (/^[Bb][\s\-_]/.test(r.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(r.flatNumber) ? 'Tower C' : 'Tower A');
-                      return rt === tName;
+                      return getFlatTower(r) === tName;
                     }).length;
 
                     return (
@@ -2341,10 +2343,7 @@ export const RentalManagementPage = () => {
               /* Render Separate Tables for Each Tower */
               <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
                 {displayedTowers.map((towerName) => {
-                  const towerFlats = sortedActiveRentals.filter((r) => {
-                    const rTower = r.tower || (/^[Bb][\s\-_]/.test(r.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(r.flatNumber) ? 'Tower C' : 'Tower A');
-                    return rTower === towerName;
-                  });
+                  const towerFlats = sortedActiveRentals.filter((r) => getFlatTower(r) === towerName);
                   const towerUnitCount = towerFlats.length;
                   const towerGross = towerFlats.reduce((s, r) => s + (Number(r.rentAmount) || 0), 0);
                   const towerNet = towerFlats.reduce((s, r) => s + (Number(r.netAmount) || 0), 0);
@@ -2371,6 +2370,8 @@ export const RentalManagementPage = () => {
                           ? 'linear-gradient(90deg, #2563eb 0%, #3b82f6 50%, #60a5fa 100%)'
                           : towerName === 'Tower C'
                           ? 'linear-gradient(90deg, #d97706 0%, #f59e0b 50%, #fbbf24 100%)'
+                          : /J\s*Tower|Tower\s*J/i.test(towerName)
+                          ? 'linear-gradient(90deg, #7c3aed 0%, #8b5cf6 50%, #a78bfa 100%)'
                           : 'linear-gradient(90deg, #15803d 0%, #22c55e 50%, #10b981 100%)'
                       }} />
 
@@ -2382,6 +2383,8 @@ export const RentalManagementPage = () => {
                             ? 'linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%)'
                             : towerName === 'Tower C'
                             ? 'linear-gradient(135deg, #fffbeb 0%, #fef3c7 100%)'
+                            : /J\s*Tower|Tower\s*J/i.test(towerName)
+                            ? 'linear-gradient(135deg, #faf5ff 0%, #f3e8ff 100%)'
                             : 'linear-gradient(135deg, #fbfdfb 0%, #f4f8f4 100%)',
                           borderBottom: '1px solid #e2e8f0',
                           display: 'flex',
@@ -2398,7 +2401,7 @@ export const RentalManagementPage = () => {
                               width: '38px',
                               height: '38px',
                               borderRadius: '8px',
-                              background: towerName === 'Tower B' ? '#3b82f6' : towerName === 'Tower C' ? '#f59e0b' : '#17652f',
+                              background: towerName === 'Tower B' ? '#3b82f6' : towerName === 'Tower C' ? '#f59e0b' : /J\s*Tower|Tower\s*J/i.test(towerName) ? '#7c3aed' : '#17652f',
                               display: 'flex',
                               alignItems: 'center',
                               justifyContent: 'center',
@@ -2506,7 +2509,7 @@ export const RentalManagementPage = () => {
                                 padding: '6px 12px',
                                 borderRadius: '6px',
                                 border: 'none',
-                                background: towerName === 'Tower B' ? '#2563eb' : towerName === 'Tower C' ? '#d97706' : '#17652f',
+                                background: towerName === 'Tower B' ? '#2563eb' : towerName === 'Tower C' ? '#d97706' : /J\s*Tower|Tower\s*J/i.test(towerName) ? '#7c3aed' : '#17652f',
                                 color: '#ffffff',
                                 fontSize: '0.78rem',
                                 fontWeight: 600,
