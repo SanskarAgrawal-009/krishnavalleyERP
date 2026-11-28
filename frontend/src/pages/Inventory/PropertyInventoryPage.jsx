@@ -189,7 +189,21 @@ export const PropertyInventoryPage = () => {
   const soldCount = flats.filter(f => (f.status || '').toLowerCase() !== 'available' && !['hold', 'booked', 'on_hold', 'pending'].includes((f.status || '').toLowerCase())).length;
   const holdCount = flats.filter(f => ['hold', 'booked', 'on_hold', 'pending'].includes((f.status || '').toLowerCase())).length;
 
-  const uniqueFloors = Array.from(new Set(flats.map(f => f.floor).filter(f => f !== undefined && f !== null))).sort((a, b) => a - b);
+  const resolveFlatFloor = (flat) => {
+    const s = String(flat?.flatNumber || '').trim();
+    const digits = s.replace(/\D/g, '');
+    let derived = 0;
+    if (/^G/i.test(s) || /ground/i.test(s)) derived = 0;
+    else if (digits.startsWith('0') && digits.length <= 3) derived = 0;
+    else if (digits.length >= 3) derived = parseInt(digits.slice(0, -2), 10) || 0;
+    if (flat?.floor !== undefined && flat?.floor !== null && !isNaN(Number(flat.floor))) {
+      const dbFl = Number(flat.floor);
+      return (dbFl === 0 && derived > 0) ? derived : dbFl;
+    }
+    return derived;
+  };
+
+  const uniqueFloors = Array.from(new Set(flats.map(f => resolveFlatFloor(f)).filter(f => f !== undefined && f !== null))).sort((a, b) => a - b);
   const standardBhkOptions = ['1BHK', '2BHK', '3BHK', '4BHK', 'Service Apartment', 'Studio', 'Penthouse', 'Villa', 'Commercial'];
   const uniqueBhkTypes = Array.from(new Set([...standardBhkOptions, ...flats.map(f => f.bhkType).filter(Boolean)]));
 
@@ -201,7 +215,7 @@ export const PropertyInventoryPage = () => {
       if (availabilityFilter === 'sold' && (status === 'available' || ['hold', 'booked', 'on_hold', 'pending'].includes(status))) return false;
       if (availabilityFilter === 'hold' && !['hold', 'booked', 'on_hold', 'pending'].includes(status)) return false;
 
-      if (floorFilter !== 'all' && String(flat.floor) !== String(floorFilter)) return false;
+      if (floorFilter !== 'all' && String(resolveFlatFloor(flat)) !== String(floorFilter)) return false;
       if (bhkFilter !== 'all' && (flat.bhkType || '').toLowerCase() !== bhkFilter.toLowerCase()) return false;
       if (flatSearchQuery.trim() && !flat.flatNumber?.toLowerCase().includes(flatSearchQuery.trim().toLowerCase())) return false;
 
@@ -2116,7 +2130,7 @@ export const PropertyInventoryPage = () => {
                     }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                         <span>Floor:</span>
-                        <strong style={{ color: '#191c1d' }}>{flat.floor === 0 ? 'Ground Floor' : `Floor ${flat.floor || 1}`}</strong>
+                        <strong style={{ color: '#191c1d' }}>{(() => { const fl = resolveFlatFloor(flat); return fl === 0 ? 'Ground Floor' : `Floor ${fl}`; })()}</strong>
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                         <span>Configuration:</span>

@@ -334,10 +334,24 @@ export const RentalManagementPage = () => {
     return { dot: '#16a34a', text: '#15803d', bg: '#dcfce7', border: '#bbf7d0' };
   };
 
-  // Floor derivation and labels
+  // Floor derivation and labels (self-healing if a cached flat has floor=0 on B-101..B-912)
   const getFloor = (flatNumber) => {
-    const num = parseInt(String(flatNumber || '').replace(/\D/g, ''), 10);
+    const s = String(flatNumber || '').trim();
+    if (/^G/i.test(s) || /ground/i.test(s)) return 0;
+    const digits = s.replace(/\D/g, '');
+    if (!digits) return 0;
+    if (digits.startsWith('0') && digits.length <= 3) return 0;
+    const num = parseInt(digits, 10);
     return isNaN(num) ? 0 : num < 100 ? 0 : Math.floor(num / 100);
+  };
+  const resolveFlatFloor = (r) => {
+    const derived = getFloor(r?.flatNumber);
+    if (r?.floor !== undefined && r?.floor !== null && !isNaN(Number(r.floor))) {
+      const dbFl = Number(r.floor);
+      if (dbFl === 0 && derived > 0) return derived;
+      return dbFl;
+    }
+    return derived;
   };
   const floorLabel = (floor) => (floor === 0 ? 'Ground Floor (G)' : `Floor ${floor}`);
 
@@ -387,22 +401,23 @@ export const RentalManagementPage = () => {
     return Array.from(towersSet).sort();
   }, [availableProjects, selectedProject, activeRentals]);
 
-  // Available floors for currently selected tower (or across all towers)
+  // Available floors for currently selected project + tower (or across all towers)
   const availableFloors = useMemo(() => {
     const relevantFlats = activeRentals.filter((r) => {
+      if (selectedProject !== 'all') {
+        const matchesProj = r.projectName === selectedProject || r.projectId === selectedProject;
+        if (!matchesProj) return false;
+      }
       if (selectedTower === 'all') return true;
       const rTower = r.tower || (/^[Bb][\s\-_]/.test(r.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(r.flatNumber) ? 'Tower C' : 'Tower A');
       return rTower === selectedTower;
     });
     const floorsSet = new Set();
     relevantFlats.forEach((r) => {
-      const fl = r.floor !== undefined && r.floor !== null && !isNaN(Number(r.floor))
-        ? Number(r.floor)
-        : getFloor(r.flatNumber);
-      floorsSet.add(fl);
+      floorsSet.add(resolveFlatFloor(r));
     });
     return Array.from(floorsSet).sort((a, b) => a - b);
-  }, [activeRentals, selectedTower]);
+  }, [activeRentals, selectedProject, selectedTower]);
 
   // Filtered Active Rentals (by Project, Tower, Floor, Document Status, Search, and Tenure)
   const filteredActiveRentals = useMemo(() => {
@@ -419,10 +434,7 @@ export const RentalManagementPage = () => {
       }
       // Floor filter
       if (selectedFloor !== 'all') {
-        const fl = r.floor !== undefined && r.floor !== null && !isNaN(Number(r.floor))
-          ? Number(r.floor)
-          : getFloor(r.flatNumber);
-        if (fl !== Number(selectedFloor)) return false;
+        if (resolveFlatFloor(r) !== Number(selectedFloor)) return false;
       }
       // Document Status filter (Agreement & Registry)
       if (docStatusFilter !== 'all') {
@@ -942,7 +954,7 @@ export const RentalManagementPage = () => {
             <ExternalLink size={12} />
           </button>
           <span style={{ fontSize: '0.72rem', color: '#6b7280', display: 'block', marginTop: '2px' }}>
-            Floor {r.floor === 0 ? 'G' : renderCellData(r.floor)} • {renderCellData(r.bhkType)}
+            {(() => { const fl = resolveFlatFloor(r); return `Floor ${fl === 0 ? 'G' : fl}`; })()} • {renderCellData(r.bhkType)}
           </span>
         </td>
 
