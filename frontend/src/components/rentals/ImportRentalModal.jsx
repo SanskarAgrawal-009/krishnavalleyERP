@@ -18,7 +18,7 @@ export const ImportRentalModal = ({
   onClose,
   onSuccess,
   initialTower = 'Tower A',
-  availableTowers = ['Tower A', 'Tower B', 'Tower C', 'J Tower']
+  availableTowers = ['Tower A', 'Tower B', 'Tower C', 'Tower E', 'Tower J']
 }) => {
   const [selectedTower, setSelectedTower] = useState(initialTower || 'Tower A');
   const [file, setFile] = useState(null);
@@ -376,7 +376,7 @@ export const ImportRentalModal = ({
               </div>
             </div>
             <div style={{ display: 'flex', gap: '8px' }}>
-              {(availableTowers || ['Tower A', 'Tower B', 'Tower C', 'J Tower']).map((tw) => (
+              {(availableTowers || ['Tower A', 'Tower B', 'Tower C', 'Tower E', 'Tower J']).map((tw) => (
                 <button
                   key={tw}
                   type="button"

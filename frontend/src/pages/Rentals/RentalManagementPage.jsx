@@ -291,7 +291,7 @@ export const RentalManagementPage = () => {
             projectName: name,
             projectCode: p.projectCode || 'KVH-01',
             buildings: p.buildings || [],
-            towers: allTowers.length > 0 ? allTowers : ['Tower A', 'Tower B', 'Tower C']
+            towers: allTowers.length > 0 ? allTowers : ['Tower A', 'Tower B', 'Tower C', 'Tower E', 'Tower J']
           });
         }
       });
@@ -304,7 +304,7 @@ export const RentalManagementPage = () => {
           projectName: name,
           projectCode: 'KVH-01',
           buildings: [],
-          towers: ['Tower A', 'Tower B', 'Tower C']
+          towers: ['Tower A', 'Tower B', 'Tower C', 'Tower E', 'Tower J']
         });
       }
     });
@@ -313,8 +313,8 @@ export const RentalManagementPage = () => {
         _id: 'proj_default',
         projectName: 'Krishna Valley Resorts',
         projectCode: 'KVH-01',
-        buildings: [{ buildingName: 'Tower A' }, { buildingName: 'Tower B' }, { buildingName: 'Tower C' }],
-        towers: ['Tower A', 'Tower B', 'Tower C']
+        buildings: [{ buildingName: 'Tower A' }, { buildingName: 'Tower B' }, { buildingName: 'Tower C' }, { buildingName: 'Tower E' }, { buildingName: 'Tower J' }],
+        towers: ['Tower A', 'Tower B', 'Tower C', 'Tower E', 'Tower J']
       }];
     }
     return Array.from(map.values());
@@ -327,7 +327,8 @@ export const RentalManagementPage = () => {
     const fn = String(r.flatNumber || '');
     if (/^[Bb][\s\-_]/.test(fn)) return 'Tower B';
     if (/^[Cc][\s\-_]/.test(fn)) return 'Tower C';
-    if (/^[Jj][\s\-_]/.test(fn)) return 'J Tower';
+    if (/^[Ee][\s\-_]/.test(fn)) return 'Tower E';
+    if (/^[Jj][\s\-_]/.test(fn)) return 'Tower J';
     return 'Tower A';
   };
 
@@ -337,6 +338,9 @@ export const RentalManagementPage = () => {
     }
     if (/Tower\s*C/i.test(towerName)) {
       return { dot: '#f59e0b', text: '#d97706', bg: '#fef3c7', border: '#fde68a' };
+    }
+    if (/Tower\s*E/i.test(towerName)) {
+      return { dot: '#0d9488', text: '#0f766e', bg: '#f0fdfa', border: '#99f6e4' };
     }
     if (/J\s*Tower|Tower\s*J|Tower\s*D/i.test(towerName)) {
       return { dot: '#8b5cf6', text: '#7c3aed', bg: '#f5f3ff', border: '#ddd6fe' };
@@ -405,7 +409,8 @@ export const RentalManagementPage = () => {
       towersSet.add('Tower A');
       towersSet.add('Tower B');
       towersSet.add('Tower C');
-      towersSet.add('J Tower');
+      towersSet.add('Tower E');
+      towersSet.add('Tower J');
     }
     return Array.from(towersSet).sort();
   }, [availableProjects, selectedProject, activeRentals]);
@@ -2370,6 +2375,8 @@ export const RentalManagementPage = () => {
                           ? 'linear-gradient(90deg, #2563eb 0%, #3b82f6 50%, #60a5fa 100%)'
                           : towerName === 'Tower C'
                           ? 'linear-gradient(90deg, #d97706 0%, #f59e0b 50%, #fbbf24 100%)'
+                          : towerName === 'Tower E'
+                          ? 'linear-gradient(90deg, #0f766e 0%, #0d9488 50%, #2dd4bf 100%)'
                           : /J\s*Tower|Tower\s*J/i.test(towerName)
                           ? 'linear-gradient(90deg, #7c3aed 0%, #8b5cf6 50%, #a78bfa 100%)'
                           : 'linear-gradient(90deg, #15803d 0%, #22c55e 50%, #10b981 100%)'
@@ -2383,6 +2390,8 @@ export const RentalManagementPage = () => {
                             ? 'linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%)'
                             : towerName === 'Tower C'
                             ? 'linear-gradient(135deg, #fffbeb 0%, #fef3c7 100%)'
+                            : towerName === 'Tower E'
+                            ? 'linear-gradient(135deg, #f0fdfa 0%, #ccfbf1 100%)'
                             : /J\s*Tower|Tower\s*J/i.test(towerName)
                             ? 'linear-gradient(135deg, #faf5ff 0%, #f3e8ff 100%)'
                             : 'linear-gradient(135deg, #fbfdfb 0%, #f4f8f4 100%)',
@@ -2401,7 +2410,7 @@ export const RentalManagementPage = () => {
                               width: '38px',
                               height: '38px',
                               borderRadius: '8px',
-                              background: towerName === 'Tower B' ? '#3b82f6' : towerName === 'Tower C' ? '#f59e0b' : /J\s*Tower|Tower\s*J/i.test(towerName) ? '#7c3aed' : '#17652f',
+                              background: towerName === 'Tower B' ? '#3b82f6' : towerName === 'Tower C' ? '#f59e0b' : towerName === 'Tower E' ? '#0d9488' : /J\s*Tower|Tower\s*J/i.test(towerName) ? '#7c3aed' : '#17652f',
                               display: 'flex',
                               alignItems: 'center',
                               justifyContent: 'center',
@@ -2509,7 +2518,7 @@ export const RentalManagementPage = () => {
                                 padding: '6px 12px',
                                 borderRadius: '6px',
                                 border: 'none',
-                                background: towerName === 'Tower B' ? '#2563eb' : towerName === 'Tower C' ? '#d97706' : /J\s*Tower|Tower\s*J/i.test(towerName) ? '#7c3aed' : '#17652f',
+                                background: towerName === 'Tower B' ? '#2563eb' : towerName === 'Tower C' ? '#d97706' : towerName === 'Tower E' ? '#0d9488' : /J\s*Tower|Tower\s*J/i.test(towerName) ? '#7c3aed' : '#17652f',
                                 color: '#ffffff',
                                 fontSize: '0.78rem',
                                 fontWeight: 600,

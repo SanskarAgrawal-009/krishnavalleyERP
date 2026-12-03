@@ -153,11 +153,14 @@ export const ManualRentalEntryModal = ({
       if (tName.includes('tower c') || tName === 'c') {
         return /^[Cc][\s\-_]/.test(f.flatNumber || '');
       }
+      if (tName.includes('tower e') || tName === 'e') {
+        return /^[Ee][\s\-_]/.test(f.flatNumber || '');
+      }
       if (tName.includes('j tower') || tName.includes('tower j') || tName === 'j') {
         return /^[Jj][\s\-_]/.test(f.flatNumber || '');
       }
       if (tName.includes('tower a') || tName === 'a') {
-        return !/^[BbCcJj][\s\-_]/.test(f.flatNumber || '');
+        return !/^[BbCcEeJj][\s\-_]/.test(f.flatNumber || '');
       }
       return false;
     });
@@ -462,8 +465,9 @@ export const ManualRentalEntryModal = ({
                 if (tName && myName && tName === myName) return true;
                 if (myName.includes('tower b') || myName === 'b') return /^[Bb][\s\-_]/.test(f.flatNumber || '');
                 if (myName.includes('tower c') || myName === 'c') return /^[Cc][\s\-_]/.test(f.flatNumber || '');
+                if (myName.includes('tower e') || myName === 'e') return /^[Ee][\s\-_]/.test(f.flatNumber || '');
                 if (myName.includes('j tower') || myName.includes('tower j') || myName === 'j') return /^[Jj][\s\-_]/.test(f.flatNumber || '');
-                if (myName.includes('tower a') || myName === 'a') return !/^[BbCcJj][\s\-_]/.test(f.flatNumber || '');
+                if (myName.includes('tower a') || myName === 'a') return !/^[BbCcEeJj][\s\-_]/.test(f.flatNumber || '');
                 return false;
               }).length;
 
