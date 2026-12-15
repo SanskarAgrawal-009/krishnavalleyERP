@@ -9,6 +9,7 @@ import Lead from '../models/Lead.js';
 import Customer from '../models/Customer.js';
 import SiteVisit from '../models/SiteVisit.js';
 import apiCache from '../utils/cacheManager.js';
+import { buildRentalScheduleAndSummary, parseAnyDate as parseRentalDate } from '../services/rentalCalculationEngine.js';
 
 // Optional models in subdirectories (safe imports with try/catch or dynamic resolution)
 let Employee, Material, Stock, PurchaseOrder;
@@ -199,71 +200,162 @@ export const getRentalReport = async (req, res) => {
       return res.json({ success: true, data: cached, source: 'cache' });
     }
 
-    const filter = getProjectFilter(projectId, getDateFilter(dateRange, customStart, customEnd));
+    const projectFilter = getProjectFilter(projectId, {});
+    const dateFilter = getDateFilter(dateRange, customStart, customEnd);
 
-    const rentals = await RentalManagement.find(filter)
+    // Canonical source: Flats enrolled in rental register
+    const flatQuery = {
+      ...projectFilter,
+      ...dateFilter,
+      $or: [
+        { takenForRental: true },
+        { 'rentalDetails.guaranteedMonthlyRent': { $gt: 0 } }
+      ]
+    };
+
+    const flats = await Flat.find(flatQuery)
       .populate('projectId', 'projectName projectCode buildings')
-      .populate('flatId', 'flatNumber floor')
-      .populate('ownerId', 'name mobileNo email')
-      .sort({ createdAt: -1 })
+      .populate('currentOwner.customerId', 'name mobileNo email')
+      .sort({ flatNumber: 1 })
       .lean();
 
     let totalMonthlyGrossPayouts = 0;
     let totalMonthlyTdsDeducted = 0;
     let totalMonthlyNetDisbursed = 0;
     let total36MonthCommitment = 0;
+    let totalDisbursedToDate = 0;
+    let totalRemainingPayable = 0;
     let activeRentBackCount = 0;
 
-    const register = rentals.map((r) => {
-      const rentBack = r.rentBack || {};
-      const grossRent = Number(rentBack.monthlyRent) || 31000;
-      const isTdsEnabled = rentBack.applyTds !== false;
-      const tdsRate = isTdsEnabled ? ((Number(rentBack.tdsPercentage) >= 0 ? Number(rentBack.tdsPercentage) : 10) / 100) : 0;
-      const tds = Math.round(grossRent * tdsRate);
-      const netRent = grossRent - tds;
-      const tenure = Number(rentBack.tenureMonths) || 36;
-      const totalTenure = netRent * tenure;
+    let register = [];
 
-      totalMonthlyGrossPayouts += grossRent;
-      totalMonthlyTdsDeducted += tds;
-      totalMonthlyNetDisbursed += netRent;
-      total36MonthCommitment += totalTenure;
-      activeRentBackCount++;
+    if (flats.length > 0) {
+      register = flats.map((f) => {
+        const rental = f.rentalDetails || {};
+        const owner = f.currentOwner || {};
+        const linkedCustomer = owner.customerId || {};
+        const tenure = rental.tenureMonths === null ? 0 : Number(rental.tenureMonths || 36);
+        const grossRent = Number(rental.guaranteedMonthlyRent) || 0;
+        const startDate = parseRentalDate(rental.startDate || rental.mouDate) || new Date();
 
-      const ownerName = r.ownerId?.name || r.customerName || 'Registered Owner';
-      const ownerPhone = r.ownerId?.mobileNo || r.customerMobile || '';
-      const towerName = r.towerName || r.projectId?.buildings?.[0]?.buildingName || 'Tower A';
-      const flatNumber = r.flatId?.flatNumber || '001';
+        const summary = buildRentalScheduleAndSummary({
+          flatNumber: f.flatNumber,
+          startDate,
+          tenureMonths: tenure,
+          dueDayOfMonth: Number(rental.dueDayOfMonth || 25),
+          guaranteedMonthlyRent: grossRent,
+          applyTds: rental.applyTds !== false,
+          tdsMode: rental.tdsMode || 'percentage',
+          tdsPercentage: rental.tdsPercentage,
+          tdsAmount: rental.tdsAmount,
+          termRevisions: rental.termRevisions || [],
+          existingEntries: rental.ledgerEntries || [],
+          fallbackDisbursedTotal: Number(rental.totalDisbursedToOwner) || 0,
+          strict: false
+        });
 
-      return {
-        id: r._id,
-        contractCode: r.contractCode || `RENT-${r._id.toString().substring(0, 8).toUpperCase()}`,
-        projectName: r.projectId?.projectName || 'Krishna Valley Residency',
-        towerName,
-        flatNumber,
-        status: r.status || 'active',
-        ownerName,
-        ownerPhone,
-        monthlyGrossRent: grossRent,
-        tdsDeducted: tds,
-        tdsPercentage: isTdsEnabled ? (rentBack.tdsPercentage || 10) : 0,
-        netMonthlyPayout: netRent,
-        total36MonthCommitment: totalTenure,
-        tenureMonths: tenure,
-        startDate: rentBack.startDate ? new Date(rentBack.startDate).toLocaleDateString('en-IN') : 'Active',
-        endDate: rentBack.endDate ? new Date(rentBack.endDate).toLocaleDateString('en-IN') : '36 Months',
-        rentDueDay: `Day ${rentBack.rentDueDay || 25} of month`
-      };
-    });
+        totalMonthlyGrossPayouts += grossRent;
+        totalMonthlyTdsDeducted += summary.tdsAmount;
+        totalMonthlyNetDisbursed += summary.netRent;
+        total36MonthCommitment += summary.totalCommitment;
+        totalDisbursedToDate += summary.totalPaid;
+        totalRemainingPayable += summary.amountOutstanding;
+        activeRentBackCount++;
+
+        return {
+          id: f._id,
+          contractCode: rental.mouNumber || `RENT-${f._id.toString().substring(0, 8).toUpperCase()}`,
+          projectName: f.projectId?.projectName || 'Krishna Valley Residency',
+          towerName: f.tower || f.projectId?.buildings?.[0]?.buildingName || 'Tower A',
+          flatNumber: f.flatNumber,
+          status: f.status || 'active',
+          ownerName: linkedCustomer.name || owner.name || 'Registered Owner',
+          ownerPhone: linkedCustomer.mobileNo || owner.mobileNo || '',
+          monthlyGrossRent: grossRent,
+          tdsDeducted: summary.tdsAmount,
+          tdsPercentage: summary.tdsPercentage,
+          netMonthlyPayout: summary.netRent,
+          total36MonthCommitment: summary.totalCommitment,
+          totalPaid: summary.totalPaid,
+          amountOutstanding: summary.amountOutstanding,
+          paidMonthsCount: summary.paidMonthsCount,
+          tenureMonths: tenure,
+          startDate: summary.startDate ? summary.startDate.toLocaleDateString('en-IN') : 'Active',
+          endDate: summary.endDate ? summary.endDate.toLocaleDateString('en-IN') : `${tenure} Months`,
+          rentDueDay: `Day ${rental.dueDayOfMonth || 25} of month`
+        };
+      });
+    } else {
+      // Fallback to RentalManagement if legacy-only environment
+      const filter = getProjectFilter(projectId, dateFilter);
+      const rentals = await RentalManagement.find(filter)
+        .populate('projectId', 'projectName projectCode buildings')
+        .populate('flatId', 'flatNumber floor')
+        .populate('ownerId', 'name mobileNo email')
+        .sort({ createdAt: -1 })
+        .lean();
+
+      register = rentals.map((r) => {
+        const rentBack = r.rentBack || {};
+        const grossRent = Number(rentBack.monthlyRent) || 0;
+        const tenure = Number(rentBack.tenureMonths) || 36;
+        const summary = buildRentalScheduleAndSummary({
+          flatNumber: r.flatId?.flatNumber || '001',
+          startDate: rentBack.startDate || new Date(),
+          tenureMonths: tenure,
+          dueDayOfMonth: Number(rentBack.rentDueDay || 25),
+          guaranteedMonthlyRent: grossRent,
+          applyTds: rentBack.applyTds !== false,
+          tdsMode: 'percentage',
+          tdsPercentage: rentBack.tdsPercentage,
+          existingEntries: r.rentBackLedger || [],
+          fallbackDisbursedTotal: Number(rentBack.totalPaidToOwner) || 0,
+          strict: false
+        });
+
+        totalMonthlyGrossPayouts += grossRent;
+        totalMonthlyTdsDeducted += summary.tdsAmount;
+        totalMonthlyNetDisbursed += summary.netRent;
+        total36MonthCommitment += summary.totalCommitment;
+        totalDisbursedToDate += summary.totalPaid;
+        totalRemainingPayable += summary.amountOutstanding;
+        activeRentBackCount++;
+
+        return {
+          id: r._id,
+          contractCode: r.contractCode || `RENT-${r._id.toString().substring(0, 8).toUpperCase()}`,
+          projectName: r.projectId?.projectName || 'Krishna Valley Residency',
+          towerName: r.towerName || r.projectId?.buildings?.[0]?.buildingName || 'Tower A',
+          flatNumber: r.flatId?.flatNumber || '001',
+          status: r.status || 'active',
+          ownerName: r.ownerId?.name || r.customerName || 'Registered Owner',
+          ownerPhone: r.ownerId?.mobileNo || r.customerMobile || '',
+          monthlyGrossRent: grossRent,
+          tdsDeducted: summary.tdsAmount,
+          tdsPercentage: summary.tdsPercentage,
+          netMonthlyPayout: summary.netRent,
+          total36MonthCommitment: summary.totalCommitment,
+          totalPaid: summary.totalPaid,
+          amountOutstanding: summary.amountOutstanding,
+          paidMonthsCount: summary.paidMonthsCount,
+          tenureMonths: tenure,
+          startDate: summary.startDate ? summary.startDate.toLocaleDateString('en-IN') : 'Active',
+          endDate: summary.endDate ? summary.endDate.toLocaleDateString('en-IN') : `${tenure} Months`,
+          rentDueDay: `Day ${rentBack.rentDueDay || 25} of month`
+        };
+      });
+    }
 
     const payload = {
       summary: {
-        totalManagedUnits: rentals.length,
+        totalManagedUnits: register.length,
         activeRentBackCount,
         totalMonthlyGrossPayouts,
         totalMonthlyTdsDeducted,
         totalMonthlyNetDisbursed,
-        total36MonthCommitment
+        total36MonthCommitment,
+        totalDisbursedToDate,
+        totalRemainingPayable
       },
       register
     };

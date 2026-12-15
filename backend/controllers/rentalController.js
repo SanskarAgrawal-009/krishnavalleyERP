@@ -4,64 +4,27 @@ import Project from '../models/Project.js';
 import mongoose from 'mongoose';
 import * as XLSX from 'xlsx';
 import apiCache from '../utils/cacheManager.js';
+import {
+  RentalValidationError,
+  parseAnyDate as engineParseAnyDate,
+  calculateEndDate as engineCalculateEndDate,
+  computeTdsBreakdown,
+  reconcileUploadedRent,
+  getEffectiveMonthIndex,
+  formatMonthYearUTC,
+  buildRentalScheduleAndSummary,
+  applyPayoutToSchedule,
+  updatePassbookMonthStatus
+} from '../services/rentalCalculationEngine.js';
 
 // Helper: Universal date parser to recover from Excel serials or any corrupt date
 export function parseAnyDate(val) {
-  if (!val) return null;
-  if (val instanceof Date) {
-    if (isNaN(val.getTime())) return null;
-    let y = val.getFullYear();
-    if (y > 3000) {
-      const serial = val.getUTCHours() > 12 ? val.getUTCFullYear() + 1 : val.getUTCFullYear();
-      if (serial >= 20000 && serial <= 75000) {
-        return new Date((serial - 25569) * 86400 * 1000);
-      }
-    }
-    return val;
-  }
-
-  const num = Number(val);
-  if (!isNaN(num) && num >= 20000 && num <= 75000) {
-    return new Date((num - 25569) * 86400 * 1000);
-  }
-
-  const str = String(val).trim();
-  if (!str || str === '—' || str === '-' || str.toLowerCase() === 'no data') return null;
-
-  // DD/MM/YYYY or DD-MM-YYYY
-  const dmyMatch = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
-  if (dmyMatch) {
-    const [, d, m, y] = dmyMatch;
-    return new Date(Date.UTC(Number(y), Number(m) - 1, Number(d)));
-  }
-
-  // YYYY-MM-DD
-  const ymdMatch = str.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
-  if (ymdMatch) {
-    const [, y, m, d] = ymdMatch;
-    return new Date(Date.UTC(Number(y), Number(m) - 1, Number(d)));
-  }
-
-  const d = new Date(str);
-  if (!isNaN(d.getTime())) {
-    if (d.getFullYear() > 3000) {
-      const serial = d.getUTCHours() > 12 ? d.getUTCFullYear() + 1 : d.getUTCFullYear();
-      if (serial >= 20000 && serial <= 75000) {
-        return new Date((serial - 25569) * 86400 * 1000);
-      }
-    }
-    return d;
-  }
-  return null;
+  return engineParseAnyDate(val);
 }
 
 // Helper: Calculate payment end date from start date and tenure in months
 function calculateEndDate(startDate, tenureMonths) {
-  const parsedStart = parseAnyDate(startDate);
-  if (!parsedStart) return null;
-  const d = new Date(parsedStart);
-  d.setMonth(d.getMonth() + Number(tenureMonths || 36));
-  return d;
+  return engineCalculateEndDate(startDate, tenureMonths);
 }
 
 // ============================================================================
@@ -122,35 +85,41 @@ export const getActiveRentals = async (req, res) => {
       const rawReg = rental.mouDate || flat.salesDetails?.agreementDate || owner.ownershipStartDate || null;
       const registryDate = parseAnyDate(rawReg);
       const rentAmount = Number(rental.guaranteedMonthlyRent) || 0;
-      const applyTds = rental.applyTds !== false;
-      const tdsMode = rental.tdsMode || 'percentage';
-      let tdsPercentage = Number(rental.tdsPercentage ?? 10);
-      let tdsAmount = 0;
-
-      if (!applyTds) {
-        tdsPercentage = 0;
-        tdsAmount = 0;
-      } else if (tdsMode === 'amount' && rental.tdsAmount !== undefined && rental.tdsAmount !== null) {
-        tdsAmount = Math.max(0, Number(rental.tdsAmount) || 0);
-        tdsPercentage = rentAmount > 0 ? Number(((tdsAmount / rentAmount) * 100).toFixed(2)) : 0;
-      } else {
-        tdsPercentage = Number(rental.tdsPercentage ?? 10);
-        tdsAmount = Number(rental.tdsAmount) > 0 ? Number(rental.tdsAmount) : Math.round(rentAmount * (tdsPercentage / 100));
-      }
-      const netAmount = rentAmount - tdsAmount;
-
       const tenureMonths = rental.tenureMonths === null ? 0 : Number(rental.tenureMonths || 36);
       const rawStart = rental.startDate || registryDate;
       const startDate = parseAnyDate(rawStart);
       const rawEnd = rental.endDate;
-      const endDate = rawEnd ? parseAnyDate(rawEnd) : (tenureMonths > 0 ? calculateEndDate(startDate, tenureMonths) : null);
 
-      const totalCommitment = tenureMonths > 0 ? (rentAmount * tenureMonths) : 0;
-      const totalPaid = Number(rental.totalDisbursedToOwner) || 0;
-      const amountOutstanding = Math.max(0, totalCommitment - totalPaid);
+      const summary = buildRentalScheduleAndSummary({
+        flatNumber: flat.flatNumber,
+        startDate: startDate || new Date(),
+        tenureMonths,
+        dueDayOfMonth: Number(rental.dueDayOfMonth || 25),
+        guaranteedMonthlyRent: rentAmount,
+        applyTds: rental.applyTds !== false,
+        tdsMode: rental.tdsMode || 'percentage',
+        tdsPercentage: rental.tdsPercentage,
+        tdsAmount: rental.tdsAmount,
+        termRevisions: rental.termRevisions || [],
+        existingEntries: rental.ledgerEntries || [],
+        fallbackDisbursedTotal: Number(rental.totalDisbursedToOwner) || 0,
+        strict: false
+      });
 
-      const paidMonthsCount = rentAmount > 0 ? Math.round(totalPaid / rentAmount) : 0;
-      const remainingMonths = tenureMonths > 0 ? Math.max(0, tenureMonths - paidMonthsCount) : 0;
+      const {
+        applyTds,
+        tdsMode,
+        tdsPercentage,
+        tdsAmount,
+        netRent: netAmount,
+        totalCommitment,
+        totalPaid,
+        amountOutstanding,
+        paidMonthsCount,
+        remainingMonths
+      } = summary;
+
+      const endDate = rawEnd ? parseAnyDate(rawEnd) : (tenureMonths > 0 ? summary.endDate : null);
 
       return {
         _id: flat._id,
@@ -406,138 +375,58 @@ export const updateRentalTerms = async (req, res) => {
 
     if (!flat.rentalDetails) flat.rentalDetails = {};
 
-    // 1. Capture Previous Terms
+    // 1. Capture Previous Terms via centralized engine
     const prevRent = Number(flat.rentalDetails.guaranteedMonthlyRent || 0);
-    const prevApplyTds = flat.rentalDetails.applyTds !== false;
-    const prevTdsMode = flat.rentalDetails.tdsMode || 'percentage';
-    let prevTdsPercent = Number(flat.rentalDetails.tdsPercentage ?? 10);
-    let prevTdsAmount = 0;
-
-    if (!prevApplyTds) {
-      prevTdsPercent = 0;
-      prevTdsAmount = 0;
-    } else if (prevTdsMode === 'amount' && flat.rentalDetails.tdsAmount !== undefined && flat.rentalDetails.tdsAmount !== null) {
-      prevTdsAmount = Math.max(0, Number(flat.rentalDetails.tdsAmount) || 0);
-      prevTdsPercent = prevRent > 0 ? Number(((prevTdsAmount / prevRent) * 100).toFixed(2)) : 0;
-    } else {
-      prevTdsAmount = Math.round(prevRent * (prevTdsPercent / 100));
-    }
-    const prevNetRent = prevRent - prevTdsAmount;
+    const prevTdsBreakdown = computeTdsBreakdown({
+      grossRent: prevRent,
+      applyTds: flat.rentalDetails.applyTds !== false,
+      tdsMode: flat.rentalDetails.tdsMode || 'percentage',
+      tdsPercentage: flat.rentalDetails.tdsPercentage,
+      tdsAmount: flat.rentalDetails.tdsAmount
+    });
+    const prevApplyTds = prevTdsBreakdown.applyTds;
+    const prevTdsMode = prevTdsBreakdown.tdsMode;
+    const prevTdsPercent = prevTdsBreakdown.tdsPercentage;
+    const prevTdsAmount = prevTdsBreakdown.tdsAmount;
+    const prevNetRent = prevTdsBreakdown.netRent;
     const prevTenure = Number(flat.rentalDetails.tenureMonths || 36);
-    const prevStart = flat.rentalDetails.startDate ? new Date(flat.rentalDetails.startDate) : new Date();
+    const prevStart = parseAnyDate(flat.rentalDetails.startDate) || new Date();
 
-    // 2. Parse New Terms
+    // 2. Parse New Terms via centralized engine
     const newRent = Number(guaranteedMonthlyRent) || 0;
-    const shouldApplyTds = applyTds !== false;
-    const newTdsMode = tdsMode === 'amount' ? 'amount' : 'percentage';
-    let newTdsPercent = Number(tdsPercentage ?? 10);
-    let newTdsAmount = 0;
-
-    if (!shouldApplyTds) {
-      newTdsPercent = 0;
-      newTdsAmount = 0;
-    } else if (newTdsMode === 'amount') {
-      newTdsAmount = Math.max(0, Number(customTdsAmount) || 0);
-      newTdsPercent = newRent > 0 ? Number(((newTdsAmount / newRent) * 100).toFixed(2)) : 0;
-    } else {
-      newTdsAmount = Math.round(newRent * (newTdsPercent / 100));
-    }
-    const newNetRent = newRent - newTdsAmount;
+    const newTdsBreakdown = computeTdsBreakdown({
+      grossRent: newRent,
+      applyTds: applyTds !== false,
+      tdsMode: tdsMode === 'amount' ? 'amount' : 'percentage',
+      tdsPercentage,
+      tdsAmount: customTdsAmount
+    });
+    const shouldApplyTds = newTdsBreakdown.applyTds;
+    const newTdsMode = newTdsBreakdown.tdsMode;
+    const newTdsPercent = newTdsBreakdown.tdsPercentage;
+    const newTdsAmount = newTdsBreakdown.tdsAmount;
+    const newNetRent = newTdsBreakdown.netRent;
     const newTenure = Math.max(1, Number(tenureMonths) || 36);
 
     const start = startDate ? (parseAnyDate(startDate) || new Date(startDate)) : (parseAnyDate(flat.rentalDetails.startDate) || parseAnyDate(mouDate) || new Date());
     const mou = mouDate ? (parseAnyDate(mouDate) || new Date(mouDate)) : (parseAnyDate(flat.rentalDetails.mouDate) || start);
-    const end = endDate ? (parseAnyDate(endDate) || new Date(endDate)) : calculateEndDate(start, newTenure);
+    const end = endDate ? (parseAnyDate(endDate) || calculateEndDate(start, newTenure)) : calculateEndDate(start, newTenure);
 
-    // 3. Determine Effective Month Index
-    let appliedFromMonthIndex = 1;
+    // 3. Determine Effective Month Index (UTC calendar alignment)
+    const appliedFromMonthIndex = getEffectiveMonthIndex(start, effectiveMonthYear);
     let effectiveDate = start;
-    let formattedEffMonthYear = effectiveMonthYear;
+    let formattedEffMonthYear = formatMonthYearUTC(start);
 
     if (effectiveMonthYear && typeof effectiveMonthYear === 'string' && effectiveMonthYear.includes('-')) {
       const [effY, effM] = effectiveMonthYear.split('-').map(Number);
-      if (!isNaN(effY) && !isNaN(effM)) {
-        effectiveDate = new Date(effY, effM - 1, 1);
-        const startY = start.getFullYear();
-        const startM = start.getMonth() + 1; // 1-12
-        const monthDiff = (effY - startY) * 12 + (effM - startM);
-        appliedFromMonthIndex = Math.max(1, monthDiff + 1);
+      if (!isNaN(effY) && !isNaN(effM) && effM >= 1 && effM <= 12) {
+        effectiveDate = new Date(Date.UTC(effY, effM - 1, 1));
         formattedEffMonthYear = `${effY}-${String(effM).padStart(2, '0')}`;
       }
-    } else {
-      const y = start.getFullYear();
-      const m = String(start.getMonth() + 1).padStart(2, '0');
-      formattedEffMonthYear = `${y}-${m}`;
     }
 
-    // 4. Calculate Total Gross Commitment (Rent * Tenure) with Effective Period Split
-    let totalCommitment = 0;
-    const priorMonthsCount = Math.min(newTenure, Math.max(0, appliedFromMonthIndex - 1));
-    const newMonthsCount = Math.max(0, newTenure - priorMonthsCount);
-
-    if (priorMonthsCount > 0 && prevRent > 0) {
-      totalCommitment = (priorMonthsCount * prevRent) + (newMonthsCount * newRent);
-    } else {
-      totalCommitment = newTenure * newRent;
-    }
-
-    const totalPaid = customTotalPaid !== undefined && customTotalPaid !== null && customTotalPaid !== ''
-      ? Math.max(0, Number(customTotalPaid))
-      : (Number(flat.rentalDetails.totalDisbursedToOwner) || 0);
-    const remaining = Math.max(0, totalCommitment - totalPaid);
-
-    // 5. Update / Regenerate Ledger Entries with Period-Specific Rates
-    const existingEntries = flat.rentalDetails.ledgerEntries || [];
-    const existingMap = new Map();
-    existingEntries.forEach((e) => {
-      if (e && e.monthIndex) existingMap.set(e.monthIndex, e);
-    });
-
-    const updatedLedgerEntries = [];
-    let runningCumulative = 0;
-
-    for (let m = 1; m <= newTenure; m++) {
-      const dueDate = new Date(start);
-      dueDate.setMonth(dueDate.getMonth() + (m - 1));
-      dueDate.setDate(Math.min(Number(dueDayOfMonth || 25), 28));
-
-      const isNewTermsMonth = m >= appliedFromMonthIndex;
-      const monthGross = isNewTermsMonth ? newRent : (prevRent > 0 ? prevRent : newRent);
-      const monthTds = isNewTermsMonth ? newTdsAmount : (prevRent > 0 ? prevTdsAmount : newTdsAmount);
-      const monthNet = isNewTermsMonth ? newNetRent : (prevRent > 0 ? prevNetRent : newNetRent);
-
-      const existing = existingMap.get(m);
-      const isPaid = existing && existing.status === 'paid';
-      const grossPaid = isPaid ? (Number(existing.grossAmount) || monthGross) : 0;
-      const netPaid = isPaid ? (Number(existing.netAmountPaid) || monthNet) : 0;
-      if (isPaid) {
-        runningCumulative += grossPaid;
-      }
-
-      const cleanFlat = String(flat.flatNumber).replace(/[^A-Za-z0-9]/g, '');
-      const isPastDue = dueDate < new Date();
-
-      updatedLedgerEntries.push({
-        monthIndex: m,
-        dueDate,
-        paymentDate: isPaid ? (existing.paymentDate || dueDate) : null,
-        paymentMode: isPaid ? (existing.paymentMode || 'NEFT') : 'Pending',
-        referenceNumber: isPaid ? existing.referenceNumber : `NEFT/KV-RENT/M${String(m).padStart(2, '0')}/${cleanFlat}`,
-        grossAmount: monthGross,
-        tdsDeducted: monthTds,
-        netAmountPaid: netPaid,
-        cumulativePaid: runningCumulative,
-        remainingTenureBalance: Math.max(0, totalCommitment - runningCumulative),
-        status: isPaid ? 'paid' : (isPastDue ? 'due' : 'upcoming'),
-        remarks: existing?.remarks || (isNewTermsMonth && appliedFromMonthIndex > 1
-          ? `Revised Terms (Effective ${formattedEffMonthYear})`
-          : 'Scheduled per Active Tenure')
-      });
-    }
-
-    // 6. Record in Audit Revisions History
-    if (!flat.rentalDetails.termRevisions) flat.rentalDetails.termRevisions = [];
-    flat.rentalDetails.termRevisions.push({
+    // 4. Prepare audit revision entry before calculating tiered schedule
+    const nextRevision = {
       revisionDate: new Date(),
       effectiveMonthYear: formattedEffMonthYear,
       effectiveDate,
@@ -564,9 +453,42 @@ export const updateRentalTerms = async (req, res) => {
         endDate: end
       },
       reason: revisionReason || `Rental terms updated effective ${formattedEffMonthYear}`
+    };
+
+    const nextTermRevisions = [
+      ...(Array.isArray(flat.rentalDetails.termRevisions) ? flat.rentalDetails.termRevisions : []),
+      nextRevision
+    ];
+
+    const hasExplicitPaidOverride = customTotalPaid !== undefined && customTotalPaid !== null && customTotalPaid !== '';
+
+    // 5. Recompute tiered schedule, strictly enforcing exact full-month validation if customTotalPaid supplied
+    const calculated = buildRentalScheduleAndSummary({
+      flatNumber: flat.flatNumber,
+      startDate: start,
+      tenureMonths: newTenure,
+      dueDayOfMonth: Number(dueDayOfMonth || 25),
+      guaranteedMonthlyRent: newRent,
+      applyTds: shouldApplyTds,
+      tdsMode: newTdsMode,
+      tdsPercentage: newTdsPercent,
+      tdsAmount: newTdsAmount,
+      termRevisions: nextTermRevisions,
+      existingEntries: flat.rentalDetails.ledgerEntries || [],
+      ...(hasExplicitPaidOverride
+        ? { overrideTotalPaid: Number(customTotalPaid), strict: true }
+        : { fallbackDisbursedTotal: Number(flat.rentalDetails.totalDisbursedToOwner) || 0, strict: false })
     });
 
-    // 7. Save Flat Rental Details
+    const totalCommitment = calculated.totalCommitment;
+    const totalPaid = calculated.totalPaid;
+    const remaining = calculated.amountOutstanding;
+    const updatedLedgerEntries = calculated.ledgerEntries;
+
+    // 6. Save Audit Revisions History
+    flat.rentalDetails.termRevisions = nextTermRevisions;
+
+    // 7. Save Flat Rental Details (keeping totalDisbursedToOwner 100% synced with passbook)
     flat.rentalDetails.guaranteedMonthlyRent = newRent;
     flat.rentalDetails.applyTds = shouldApplyTds;
     flat.rentalDetails.tdsMode = newTdsMode;
@@ -581,6 +503,7 @@ export const updateRentalTerms = async (req, res) => {
     flat.rentalDetails.effectiveFromMonthYear = formattedEffMonthYear;
     flat.rentalDetails.effectiveDate = effectiveDate;
     flat.rentalDetails.total36MonthCommitment = totalCommitment;
+    flat.rentalDetails.totalDisbursedToOwner = totalPaid;
     flat.rentalDetails.remainingPayableToOwner = remaining;
     flat.rentalDetails.ledgerEntries = updatedLedgerEntries;
     flat.takenForRental = true;
@@ -619,7 +542,7 @@ export const updateRentalTerms = async (req, res) => {
     });
   } catch (error) {
     console.error('Error updating rental terms:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(error.statusCode || 500).json({ success: false, code: error.code, message: error.message });
   }
 };
 
@@ -1054,57 +977,59 @@ export const recordRentalPayout = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Flat not found' });
     }
 
-    const payAmount = Number(amount);
-    if (isNaN(payAmount) || payAmount <= 0) {
-      return res.status(400).json({ success: false, message: 'Valid positive payment amount required' });
-    }
-
-    if (!flat.rentalDetails) flat.rentalDetails = {};
-
-    const currentDisbursed = Number(flat.rentalDetails.totalDisbursedToOwner) || 0;
-    const newDisbursed = currentDisbursed + payAmount;
-    flat.rentalDetails.totalDisbursedToOwner = newDisbursed;
-
-    const tenure = Number(flat.rentalDetails.tenureMonths || 36);
-    const monthlyRent = Number(flat.rentalDetails.guaranteedMonthlyRent || 0);
-    const shouldApplyTds = flat.rentalDetails.applyTds !== false;
-    const tdsPercent = Number(flat.rentalDetails.tdsPercentage ?? 10);
-    const tdsAmount = shouldApplyTds ? Math.round(monthlyRent * (tdsPercent / 100)) : 0;
-    const netRent = monthlyRent - tdsAmount;
-    const totalCommitment = netRent * tenure;
-
-    flat.rentalDetails.remainingPayableToOwner = Math.max(0, totalCommitment - newDisbursed);
-
-    // Append to ledger entries
-    if (!flat.rentalDetails.ledgerEntries) flat.rentalDetails.ledgerEntries = [];
-    flat.rentalDetails.ledgerEntries.push({
-      monthIndex: monthIndex || (flat.rentalDetails.ledgerEntries.length + 1),
-      dueDate: new Date(paymentDate || new Date()),
-      paymentDate: new Date(paymentDate || new Date()),
+    const rental = flat.rentalDetails || {};
+    const result = applyPayoutToSchedule({
+      flatNumber: flat.flatNumber,
+      startDate: rental.startDate || rental.mouDate || new Date(),
+      tenureMonths: Number(rental.tenureMonths || 36),
+      dueDayOfMonth: Number(rental.dueDayOfMonth || 25),
+      guaranteedMonthlyRent: Number(rental.guaranteedMonthlyRent || 0),
+      applyTds: rental.applyTds !== false,
+      tdsMode: rental.tdsMode || 'percentage',
+      tdsPercentage: rental.tdsPercentage,
+      tdsAmount: rental.tdsAmount,
+      termRevisions: rental.termRevisions || [],
+      existingEntries: rental.ledgerEntries || [],
+      fallbackDisbursedTotal: Number(rental.totalDisbursedToOwner) || 0,
+      monthIndex,
+      amount,
+      paymentDate,
       paymentMode,
-      referenceNumber: referenceNumber || `PAY-${Date.now()}`,
-      grossAmount: payAmount,
-      tdsDeducted: 0,
-      netAmountPaid: payAmount,
-      cumulativePaid: newDisbursed,
-      remainingTenureBalance: flat.rentalDetails.remainingPayableToOwner,
-      status: 'paid',
-      remarks: remarks || 'Recorded via Rental Management Hub'
+      referenceNumber,
+      remarks
     });
+
+    flat.rentalDetails.total36MonthCommitment = result.totalCommitment;
+    flat.rentalDetails.totalDisbursedToOwner = result.totalPaid;
+    flat.rentalDetails.remainingPayableToOwner = result.amountOutstanding;
+    flat.rentalDetails.ledgerEntries = result.ledgerEntries;
+    flat.rentalDetails.lastPayoutDate = new Date();
+    flat.takenForRental = true;
 
     await flat.save();
 
+    if (apiCache) {
+      apiCache.invalidatePrefix('flats');
+      apiCache.invalidatePrefix('reports');
+    }
+
     return res.json({
       success: true,
-      message: `Payout of ₹${payAmount.toLocaleString('en-IN')} recorded successfully`,
+      message: `Payout of ₹${result.settledGrossAmount.toLocaleString('en-IN')} (${result.paidMonthsApplied.length} month${result.paidMonthsApplied.length > 1 ? 's' : ''}) recorded successfully`,
       data: {
-        totalDisbursedToOwner: newDisbursed,
-        remainingPayableToOwner: flat.rentalDetails.remainingPayableToOwner
+        totalCommitment: result.totalCommitment,
+        totalDisbursedToOwner: result.totalPaid,
+        remainingPayableToOwner: result.amountOutstanding,
+        paidMonthsCount: result.paidMonthsCount,
+        paidMonthsApplied: result.paidMonthsApplied,
+        settledGrossAmount: result.settledGrossAmount,
+        settledTdsAmount: result.settledTdsAmount,
+        settledNetAmount: result.settledNetAmount
       }
     });
   } catch (error) {
     console.error('Error recording rental payout:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(error.statusCode || 500).json({ success: false, code: error.code, message: error.message });
   }
 };
 
@@ -1158,7 +1083,7 @@ export const transferOwnership = async (req, res) => {
       registryDate: currentRental.mouDate || currentOwner.ownershipStartDate || null,
       monthlyRent: Number(currentRental.guaranteedMonthlyRent || 0),
       applyTds: currentRental.applyTds !== false,
-      tdsPercentage: Number(currentRental.tdsPercentage || 10),
+      tdsPercentage: Number(currentRental.tdsPercentage ?? 10),
       ownershipStartDate: currentOwner.ownershipStartDate || currentRental.startDate || null,
       ownershipEndDate: new Date(transferDate),
       transferDate: new Date(transferDate),
@@ -1210,38 +1135,52 @@ export const transferOwnership = async (req, res) => {
       ownershipType: 'individual'
     };
 
-    // 4. Setup NEW active rental terms (Table 1 reset for new owner)
+    // 4. Setup NEW active rental terms (Table 1 reset for new owner via engine)
     const rent = newMonthlyRent !== undefined ? Number(newMonthlyRent) : Number(currentRental.guaranteedMonthlyRent || 0);
-    const shouldApplyTds = applyTds !== false;
-    const tdsPercent = Number(tdsPercentage ?? 10);
-    const tdsAmount = shouldApplyTds ? Math.round(rent * (tdsPercent / 100)) : 0;
-    const netRent = rent - tdsAmount;
-
     const tenure = Math.max(1, Number(newTenureMonths) || 36);
-    const start = new Date(newStartDate);
-    const end = calculateEndDate(start, tenure);
-    const totalCommitment = rent * tenure;
+    const start = parseAnyDate(newStartDate) || new Date();
+    const dueDay = Number(currentRental.dueDayOfMonth || 25);
+
+    const newOwnerSchedule = buildRentalScheduleAndSummary({
+      flatNumber: flat.flatNumber,
+      startDate: start,
+      tenureMonths: tenure,
+      dueDayOfMonth: dueDay,
+      guaranteedMonthlyRent: rent,
+      applyTds: applyTds !== false,
+      tdsMode: 'percentage',
+      tdsPercentage,
+      overrideTotalPaid: 0,
+      strict: true
+    });
 
     flat.rentalDetails = {
       isRentBackActive: true,
       guaranteedMonthlyRent: rent,
-      applyTds: applyTds !== false,
-      tdsPercentage: Number(tdsPercentage),
-      mouDate: new Date(newRegistryDate),
-      startDate: start,
-      endDate: end,
+      applyTds: newOwnerSchedule.applyTds,
+      tdsMode: newOwnerSchedule.tdsMode,
+      tdsPercentage: newOwnerSchedule.tdsPercentage,
+      tdsAmount: newOwnerSchedule.tdsAmount,
+      mouDate: parseAnyDate(newRegistryDate) || new Date(),
+      startDate: newOwnerSchedule.startDate,
+      endDate: newOwnerSchedule.endDate,
       tenureMonths: tenure,
-      dueDayOfMonth: currentRental.dueDayOfMonth || 25,
-      total36MonthCommitment: totalCommitment,
-      totalDisbursedToOwner: 0, // Reset for new owner
-      remainingPayableToOwner: totalCommitment,
-      ledgerEntries: []
+      dueDayOfMonth: dueDay,
+      total36MonthCommitment: newOwnerSchedule.totalCommitment,
+      totalDisbursedToOwner: 0,
+      remainingPayableToOwner: newOwnerSchedule.totalCommitment,
+      ledgerEntries: newOwnerSchedule.ledgerEntries
     };
 
     flat.status = 'resell';
     flat.takenForRental = true;
 
     await flat.save();
+
+    if (apiCache) {
+      apiCache.invalidatePrefix('flats');
+      apiCache.invalidatePrefix('reports');
+    }
 
     return res.json({
       success: true,
@@ -1342,41 +1281,37 @@ export const createManualRentalEntry = async (req, res) => {
       await customer.save();
     }
 
-    const shouldApplyTds = applyTds !== false;
-    const resolvedTdsMode = tdsMode === 'amount' ? 'amount' : 'percentage';
-    let tdsPercent = Number(tdsPercentage) || 10;
-    let finalTdsAmount = 0;
-
-    if (!shouldApplyTds) {
-      tdsPercent = 0;
-      finalTdsAmount = 0;
-    } else if (resolvedTdsMode === 'amount') {
-      finalTdsAmount = Math.max(0, Number(customTdsAmount) || 0);
-      tdsPercent = rent > 0 ? Number(((finalTdsAmount / rent) * 100).toFixed(2)) : 0;
-    } else {
-      finalTdsAmount = Math.round(rent * (tdsPercent / 100));
-    }
-    const netAmount = rent - finalTdsAmount;
+    const tdsBreakdown = computeTdsBreakdown({
+      grossRent: rent,
+      applyTds: applyTds !== false,
+      tdsMode: tdsMode === 'amount' ? 'amount' : 'percentage',
+      tdsPercentage,
+      tdsAmount: customTdsAmount
+    });
+    const shouldApplyTds = tdsBreakdown.applyTds;
+    const resolvedTdsMode = tdsBreakdown.tdsMode;
+    const tdsPercent = tdsBreakdown.tdsPercentage;
+    const finalTdsAmount = tdsBreakdown.tdsAmount;
 
     const tenure = Math.max(1, Number(tenureMonths) || 36);
     const mou = registryDate ? (parseAnyDate(registryDate) || new Date(registryDate)) : new Date();
     const start = startDate ? (parseAnyDate(startDate) || new Date(startDate)) : mou;
     const end = req.body.endDate ? (parseAnyDate(req.body.endDate) || calculateEndDate(start, tenure)) : calculateEndDate(start, tenure);
-    const totalCommitment = rent * tenure;
-    const paid = Math.max(0, Number(totalPaid) || 0);
-    const remaining = Math.max(0, totalCommitment - paid);
+    const paid = Number(totalPaid || 0);
 
-    // Initial payout ledger entry if totalPaid > 0
-    const ledgerEntries = [];
-    if (paid > 0) {
-      ledgerEntries.push({
-        payoutDate: start,
-        amountPaid: paid,
-        paymentMode: 'NEFT',
-        transactionReference: 'INITIAL_BALANCE',
-        remarks: 'Opening disbursed rent balance recorded at manual enrollment'
-      });
-    }
+    const scheduleSummary = buildRentalScheduleAndSummary({
+      flatNumber: flat.flatNumber,
+      startDate: start,
+      tenureMonths: tenure,
+      dueDayOfMonth: 25,
+      guaranteedMonthlyRent: rent,
+      applyTds: shouldApplyTds,
+      tdsMode: resolvedTdsMode,
+      tdsPercentage: tdsPercent,
+      tdsAmount: finalTdsAmount,
+      overrideTotalPaid: paid,
+      strict: true
+    });
 
     flat.currentOwner = {
       customerId: customer._id,
@@ -1399,10 +1334,10 @@ export const createManualRentalEntry = async (req, res) => {
       endDate: end,
       tenureMonths: tenure,
       dueDayOfMonth: 25,
-      total36MonthCommitment: totalCommitment,
-      totalDisbursedToOwner: paid,
-      remainingPayableToOwner: remaining,
-      ledgerEntries
+      total36MonthCommitment: scheduleSummary.totalCommitment,
+      totalDisbursedToOwner: scheduleSummary.totalPaid,
+      remainingPayableToOwner: scheduleSummary.amountOutstanding,
+      ledgerEntries: scheduleSummary.ledgerEntries
     };
 
     flat.takenForRental = true;
@@ -1445,7 +1380,7 @@ export const createManualRentalEntry = async (req, res) => {
     });
   } catch (error) {
     console.error('Error creating manual rental entry:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(error.statusCode || 500).json({ success: false, code: error.code, message: error.message });
   }
 };
 
@@ -1510,34 +1445,34 @@ export const importRentalsFromExcel = async (req, res) => {
       const rawTdsAmount = row.tdsAmount ?? row['TDS Amount'] ?? row['TDS (Amount)'] ?? row['TDS (₹)'] ?? row['TDS Value'] ?? row['TDS Deducted'] ?? row['TDS Amt'];
       const rawTdsPercent = row.tdsPercentage ?? row['TDS %'] ?? row['TDS Percentage'] ?? row['TDS Rate'] ?? row.tdsPercent;
 
-      let tdsMode = 'percentage';
-      let tdsPercentage = 10;
-      let tdsAmount = 0;
+      let parsedTdsMode = 'percentage';
+      let parsedTdsPercent = 10;
+      let parsedTdsAmount;
 
       if (!applyTds) {
-        tdsPercentage = 0;
-        tdsAmount = 0;
+        parsedTdsPercent = 0;
+        parsedTdsAmount = 0;
       } else if (rawTdsAmount !== undefined && rawTdsAmount !== '' && !isNaN(Number(rawTdsAmount)) && Number(rawTdsAmount) > 0) {
-        tdsMode = 'amount';
-        tdsAmount = Math.max(0, Number(rawTdsAmount));
-        tdsPercentage = rentAmount > 0 ? Number(((tdsAmount / rentAmount) * 100).toFixed(2)) : 0;
+        parsedTdsMode = 'amount';
+        parsedTdsAmount = Number(rawTdsAmount);
       } else if (rawTdsPercent !== undefined && rawTdsPercent !== '') {
-        tdsMode = 'percentage';
         const cleanPct = String(rawTdsPercent).replace(/%/g, '').trim();
-        tdsPercentage = !isNaN(Number(cleanPct)) ? Number(cleanPct) : 10;
-        tdsAmount = Math.round(rentAmount * (tdsPercentage / 100));
+        parsedTdsPercent = !isNaN(Number(cleanPct)) ? Number(cleanPct) : 10;
       } else if (rawTds && rawTds.includes('%')) {
-        tdsMode = 'percentage';
         const cleanPct = rawTds.replace(/%/g, '').trim();
-        tdsPercentage = !isNaN(Number(cleanPct)) ? Number(cleanPct) : 10;
-        tdsAmount = Math.round(rentAmount * (tdsPercentage / 100));
-      } else {
-        tdsMode = 'percentage';
-        tdsPercentage = 10;
-        tdsAmount = Math.round(rentAmount * 0.1);
+        parsedTdsPercent = !isNaN(Number(cleanPct)) ? Number(cleanPct) : 10;
       }
 
-      const netAmount = rentAmount - tdsAmount;
+      const tdsBreakdown = computeTdsBreakdown({
+        grossRent: rentAmount,
+        applyTds,
+        tdsMode: parsedTdsMode,
+        tdsPercentage: parsedTdsPercent,
+        tdsAmount: parsedTdsAmount
+      });
+      const tdsMode = tdsBreakdown.tdsMode;
+      const tdsPercentage = tdsBreakdown.tdsPercentage;
+      const tdsAmount = tdsBreakdown.tdsAmount;
 
       const registryDateStr = row.registryDate || row['Registry Date'] || row.mouDate || row['MOU Date'] || null;
       const startDateStr = row.startDate || row['Payment Starting Date'] || row['Start Date'] || registryDateStr;
@@ -1630,18 +1565,25 @@ export const importRentalsFromExcel = async (req, res) => {
       const mou = parseAnyDate(registryDateStr) || new Date();
       const start = parseAnyDate(startDateStr) || mou;
       const end = endDateStr ? (parseAnyDate(endDateStr) || calculateEndDate(start, tenureMonths)) : calculateEndDate(start, tenureMonths);
-      const totalCommitment = rentAmount * tenureMonths;
-      const remaining = Math.max(0, totalCommitment - totalPaid);
 
-      const ledgerEntries = [];
-      if (totalPaid > 0) {
-        ledgerEntries.push({
-          payoutDate: start,
-          amountPaid: totalPaid,
-          paymentMode: 'NEFT',
-          transactionReference: 'INITIAL_DISBURSED',
-          remarks: 'Imported opening disbursed amount from Excel sheet'
+      let importSchedule;
+      try {
+        importSchedule = buildRentalScheduleAndSummary({
+          flatNumber: flat.flatNumber,
+          startDate: start,
+          tenureMonths,
+          dueDayOfMonth: 25,
+          guaranteedMonthlyRent: rentAmount,
+          applyTds,
+          tdsMode,
+          tdsPercentage,
+          tdsAmount,
+          overrideTotalPaid: totalPaid,
+          strict: true
         });
+      } catch (validationErr) {
+        errors.push(`Row ${i + 1} (${flat.flatNumber}): ${validationErr.message}`);
+        continue;
       }
 
       flat.currentOwner = {
@@ -1668,10 +1610,10 @@ export const importRentalsFromExcel = async (req, res) => {
         endDate: end,
         tenureMonths,
         dueDayOfMonth: 25,
-        total36MonthCommitment: totalCommitment,
-        totalDisbursedToOwner: totalPaid,
-        remainingPayableToOwner: remaining,
-        ledgerEntries,
+        total36MonthCommitment: importSchedule.totalCommitment,
+        totalDisbursedToOwner: importSchedule.totalPaid,
+        remainingPayableToOwner: importSchedule.amountOutstanding,
+        ledgerEntries: importSchedule.ledgerEntries,
         ...(existingRegDoc?.fileUrl ? { registryDocument: existingRegDoc } : {}),
         ...(existingAgrDoc?.fileUrl ? { agreementDocument: existingAgrDoc } : {})
       };
@@ -1708,7 +1650,7 @@ export const importRentalsFromExcel = async (req, res) => {
 };
 
 // ============================================================================
-// HELPER: Generate Month-by-Month Passbook Ledger Entries
+// HELPER: Generate Month-by-Month Passbook Ledger Entries (delegates to engine)
 // ============================================================================
 export function generatePassbookEntries({
   flatNumber = '',
@@ -1719,120 +1661,29 @@ export function generatePassbookEntries({
   tdsMode = 'percentage',
   tdsPercentage = 10,
   tdsAmount = 0,
-  netRent = 0,
   totalPaid = 0,
   dueDayOfMonth = 25,
-  existingEntries = []
+  termRevisions = [],
+  existingEntries = [],
+  strict = false
 }) {
-  const tenure = Math.max(1, Number(tenureMonths) || 36);
-  const gross = Number(grossRent) || 0;
-  let computedTds = 0;
-  let tdsPct = 0;
-
-  if (applyTds) {
-    if (tdsMode === 'amount' && tdsAmount !== undefined && tdsAmount !== null && Number(tdsAmount) > 0) {
-      computedTds = Math.max(0, Number(tdsAmount));
-      tdsPct = gross > 0 ? Number(((computedTds / gross) * 100).toFixed(2)) : 0;
-    } else {
-      tdsPct = Number(tdsPercentage ?? 10);
-      computedTds = Math.round(gross * (tdsPct / 100));
-    }
-  }
-
-  const computedNet = Number(netRent) > 0 ? Number(netRent) : (gross - computedTds);
-  const monthlyPayout = computedNet;
-  const paid = Number(totalPaid) || 0;
-
-  // The total paid amount in rental excel is without TDS (gross rent * paidMonths)
-  const monthlyUnit = gross > 0 ? gross : 1;
-  const paidMonthsCount = Math.min(tenure, Math.round(paid / monthlyUnit));
-  const remainderPaid = paid % monthlyUnit;
-
-  const start = startDate ? new Date(startDate) : new Date();
-  const safeStart = isNaN(start.getTime()) ? new Date() : start;
-
-  // Index existing entries by monthIndex if any
-  const existingMap = new Map();
-  if (Array.isArray(existingEntries)) {
-    existingEntries.forEach((e) => {
-      if (e && e.monthIndex) existingMap.set(e.monthIndex, e);
-    });
-  }
-
-  const entries = [];
-  let runningCumulative = 0;
-  const totalTenureGrossCommitment = tenure * gross;
-
-  for (let m = 1; m <= tenure; m++) {
-    const dueDate = new Date(safeStart);
-    dueDate.setMonth(dueDate.getMonth() + (m - 1));
-    dueDate.setDate(Math.min(dueDayOfMonth, 28)); // keep valid day
-
-    const cleanFlat = String(flatNumber).replace(/[^A-Za-z0-9]/g, '');
-    const existing = existingMap.get(m);
-
-    if (m <= paidMonthsCount) {
-      runningCumulative += gross;
-      const remainingBalance = Math.max(0, totalTenureGrossCommitment - runningCumulative);
-      const paymentDate = existing?.paymentDate ? new Date(existing.paymentDate) : dueDate;
-
-      entries.push({
-        monthIndex: m,
-        dueDate,
-        paymentDate,
-        paymentMode: existing?.paymentMode || 'NEFT',
-        referenceNumber: existing?.referenceNumber || `NEFT/KV-RENT/M${String(m).padStart(2, '0')}/${cleanFlat}`,
-        grossAmount: gross,
-        tdsDeducted: computedTds,
-        netAmountPaid: monthlyPayout,
-        cumulativePaid: runningCumulative,
-        remainingTenureBalance: remainingBalance,
-        status: 'paid',
-        remarks: existing?.remarks || 'Disbursed via Direct Bank Transfer (NEFT)'
-      });
-    } else if (m === paidMonthsCount + 1 && remainderPaid > 0) {
-      runningCumulative += remainderPaid;
-      const remainingBalance = Math.max(0, totalTenureGrossCommitment - runningCumulative);
-      const partialTds = applyTds
-        ? (tdsPct > 0 ? Math.round(remainderPaid * (tdsPct / 100)) : 0)
-        : 0;
-
-      entries.push({
-        monthIndex: m,
-        dueDate,
-        paymentDate: existing?.paymentDate ? new Date(existing.paymentDate) : dueDate,
-        paymentMode: existing?.paymentMode || 'NEFT',
-        referenceNumber: existing?.referenceNumber || `NEFT/PARTIAL-M${String(m).padStart(2, '0')}/${cleanFlat}`,
-        grossAmount: remainderPaid,
-        tdsDeducted: partialTds,
-        netAmountPaid: remainderPaid - partialTds,
-        cumulativePaid: runningCumulative,
-        remainingTenureBalance: remainingBalance,
-        status: 'partial',
-        remarks: existing?.remarks || `Partial payout of ₹${remainderPaid.toLocaleString('en-IN')}`
-      });
-    } else {
-      const remainingBalance = Math.max(0, totalTenureGrossCommitment - runningCumulative);
-      const isPastDue = dueDate < new Date();
-
-      entries.push({
-        monthIndex: m,
-        dueDate,
-        paymentDate: existing?.status === 'paid' ? existing.paymentDate : null,
-        paymentMode: existing?.status === 'paid' ? (existing.paymentMode || 'NEFT') : 'Pending',
-        referenceNumber: existing?.status === 'paid' ? existing.referenceNumber : '—',
-        grossAmount: gross,
-        tdsDeducted: computedTds,
-        netAmountPaid: existing?.status === 'paid' ? monthlyPayout : 0,
-        cumulativePaid: runningCumulative,
-        remainingTenureBalance: remainingBalance,
-        status: existing?.status === 'paid' ? 'paid' : (isPastDue ? 'due' : 'upcoming'),
-        remarks: existing?.remarks || (isPastDue ? 'Disbursement Overdue' : 'Scheduled per Active Tenure')
-      });
-    }
-  }
-
-  return entries;
+  const hasExistingPaid = Array.isArray(existingEntries) && existingEntries.some((e) => e?.monthIndex && e?.status === 'paid');
+  return buildRentalScheduleAndSummary({
+    flatNumber,
+    startDate,
+    tenureMonths,
+    dueDayOfMonth,
+    guaranteedMonthlyRent: grossRent,
+    applyTds,
+    tdsMode,
+    tdsPercentage,
+    tdsAmount,
+    termRevisions,
+    existingEntries,
+    ...(hasExistingPaid
+      ? { fallbackDisbursedTotal: Number(totalPaid) || 0, strict: false }
+      : { overrideTotalPaid: Number(totalPaid) || 0, strict }),
+  }).ledgerEntries;
 }
 
 // ============================================================================
@@ -1868,56 +1719,28 @@ export const getCustomerRentalLedgers = async (req, res) => {
       const ownerPan = linkedCustomer.panNumber || linkedCustomer.ownerDetails?.panNumber || owner.panNumber || '—';
       const ownerBank = linkedCustomer.bankDetails || linkedCustomer.ownerDetails?.bankDetails || owner.bankDetails || {};
 
-      const registryDate = rental.mouDate || flat.salesDetails?.agreementDate || owner.ownershipStartDate || null;
+      const registryDate = parseAnyDate(rental.mouDate || flat.salesDetails?.agreementDate || owner.ownershipStartDate || null);
       const tenureMonths = rental.tenureMonths === null ? 0 : Number(rental.tenureMonths || 36);
       const grossRent = Number(rental.guaranteedMonthlyRent || 0);
-      const applyTds = rental.applyTds !== false;
-      const tdsMode = rental.tdsMode || 'percentage';
-      let tdsPercentage = Number(rental.tdsPercentage ?? 10);
-      let tdsAmount = 0;
+      const startDate = parseAnyDate(rental.startDate) || registryDate || new Date();
 
-      if (!applyTds) {
-        tdsPercentage = 0;
-        tdsAmount = 0;
-      } else if (tdsMode === 'amount' && rental.tdsAmount !== undefined && rental.tdsAmount !== null) {
-        tdsAmount = Math.max(0, Number(rental.tdsAmount) || 0);
-        tdsPercentage = grossRent > 0 ? Number(((tdsAmount / grossRent) * 100).toFixed(2)) : 0;
-      } else {
-        tdsPercentage = Number(rental.tdsPercentage ?? 10);
-        tdsAmount = Number(rental.tdsAmount) > 0 ? Number(rental.tdsAmount) : Math.round(grossRent * (tdsPercentage / 100));
-      }
-      const netRent = grossRent - tdsAmount;
+      const summary = buildRentalScheduleAndSummary({
+        flatNumber: flat.flatNumber,
+        startDate,
+        tenureMonths,
+        dueDayOfMonth: Number(rental.dueDayOfMonth || 25),
+        guaranteedMonthlyRent: grossRent,
+        applyTds: rental.applyTds !== false,
+        tdsMode: rental.tdsMode || 'percentage',
+        tdsPercentage: rental.tdsPercentage,
+        tdsAmount: rental.tdsAmount,
+        termRevisions: rental.termRevisions || [],
+        existingEntries: rental.ledgerEntries || [],
+        fallbackDisbursedTotal: Number(rental.totalDisbursedToOwner) || 0,
+        strict: false
+      });
 
-      const startDate = rental.startDate ? new Date(rental.startDate) : (registryDate ? new Date(registryDate) : new Date());
-      const endDate = rental.endDate ? new Date(rental.endDate) : calculateEndDate(startDate, tenureMonths);
-
-      const totalPaid = Number(rental.totalDisbursedToOwner || 0);
-      const totalCommitmentGross = grossRent * tenureMonths;
-      const totalCommitmentNet = netRent * tenureMonths;
-      const amountOutstanding = Math.max(0, totalCommitmentGross - totalPaid);
-
-      // Synthesize or use stored passbook entries
-      const storedEntries = rental.ledgerEntries || [];
-      const passbookEntries = (storedEntries.length >= tenureMonths)
-        ? storedEntries
-        : generatePassbookEntries({
-          flatNumber: flat.flatNumber,
-          startDate,
-          tenureMonths,
-          grossRent,
-          applyTds,
-          tdsMode,
-          tdsPercentage,
-          tdsAmount,
-          netRent,
-          totalPaid,
-          dueDayOfMonth: Number(rental.dueDayOfMonth || 25),
-          existingEntries: storedEntries
-        });
-
-      const paidCount = passbookEntries.filter((e) => e.status === 'paid').length;
-      const dueCount = passbookEntries.filter((e) => e.status === 'due').length;
-      const upcomingCount = passbookEntries.filter((e) => e.status === 'upcoming').length;
+      const endDate = rental.endDate ? (parseAnyDate(rental.endDate) || summary.endDate) : summary.endDate;
 
       return {
         flatId: flat._id,
@@ -1937,20 +1760,20 @@ export const getCustomerRentalLedgers = async (req, res) => {
         endDate,
         tenureMonths,
         grossRent,
-        applyTds,
-        tdsMode,
-        tdsPercentage,
-        tdsAmount,
-        netRent,
-        totalCommitmentGross,
-        totalCommitmentNet,
-        totalPaid,
-        amountOutstanding,
-        paidCount,
-        dueCount,
-        upcomingCount,
-        completionPercentage: tenureMonths > 0 ? Math.min(100, Math.round((paidCount / tenureMonths) * 100)) : 0,
-        passbookEntries
+        applyTds: summary.applyTds,
+        tdsMode: summary.tdsMode,
+        tdsPercentage: summary.tdsPercentage,
+        tdsAmount: summary.tdsAmount,
+        netRent: summary.netRent,
+        totalCommitmentGross: summary.totalCommitment,
+        totalCommitmentNet: summary.totalCommitmentNet,
+        totalPaid: summary.totalPaid,
+        amountOutstanding: summary.amountOutstanding,
+        paidCount: summary.paidMonthsCount,
+        dueCount: summary.dueCount,
+        upcomingCount: summary.upcomingCount,
+        completionPercentage: summary.completionPercentage,
+        passbookEntries: summary.ledgerEntries
       };
     });
 
@@ -1968,9 +1791,9 @@ export const getCustomerRentalLedgers = async (req, res) => {
       filtered = filtered.filter((l) => l.tenureMonths === Number(tenure));
     }
     if (status === 'completed') {
-      filtered = filtered.filter((l) => l.paidCount >= l.tenureMonths);
+      filtered = filtered.filter((l) => l.tenureMonths > 0 && l.paidCount >= l.tenureMonths);
     } else if (status === 'active') {
-      filtered = filtered.filter((l) => l.paidCount < l.tenureMonths);
+      filtered = filtered.filter((l) => l.tenureMonths === 0 || l.paidCount < l.tenureMonths);
     }
 
     const totalAccounts = filtered.length;
@@ -2022,54 +1845,38 @@ export const autoGeneratePassbookFromRegister = async (req, res) => {
       const registryDate = rental.mouDate || flat.salesDetails?.agreementDate || owner.ownershipStartDate || new Date();
       const tenureMonths = rental.tenureMonths === null ? 0 : Number(rental.tenureMonths || 36);
       const grossRent = Number(rental.guaranteedMonthlyRent || 0);
-      const applyTds = rental.applyTds !== false;
-      const tdsMode = rental.tdsMode || 'percentage';
-      let tdsPercentage = Number(rental.tdsPercentage ?? 10);
-      let tdsAmount = 0;
+      const startDate = parseAnyDate(rental.startDate) || parseAnyDate(registryDate) || new Date();
 
-      if (!applyTds) {
-        tdsPercentage = 0;
-        tdsAmount = 0;
-      } else if (tdsMode === 'amount' && rental.tdsAmount !== undefined && rental.tdsAmount !== null) {
-        tdsAmount = Math.max(0, Number(rental.tdsAmount) || 0);
-        tdsPercentage = grossRent > 0 ? Number(((tdsAmount / grossRent) * 100).toFixed(2)) : 0;
-      } else {
-        tdsPercentage = Number(rental.tdsPercentage ?? 10);
-        tdsAmount = Number(rental.tdsAmount) > 0 ? Number(rental.tdsAmount) : Math.round(grossRent * (tdsPercentage / 100));
-      }
-      const netRent = grossRent - tdsAmount;
-      const totalPaid = Number(rental.totalDisbursedToOwner || 0);
-      const startDate = rental.startDate ? new Date(rental.startDate) : new Date(registryDate);
-      const endDate = calculateEndDate(startDate, tenureMonths);
-
-      const generatedEntries = generatePassbookEntries({
+      const synced = buildRentalScheduleAndSummary({
         flatNumber: flat.flatNumber,
         startDate,
         tenureMonths,
-        grossRent,
-        applyTds,
-        tdsMode,
-        tdsPercentage,
-        tdsAmount,
-        netRent,
-        totalPaid,
         dueDayOfMonth: Number(rental.dueDayOfMonth || 25),
-        existingEntries: rental.ledgerEntries || []
+        guaranteedMonthlyRent: grossRent,
+        applyTds: rental.applyTds !== false,
+        tdsMode: rental.tdsMode || 'percentage',
+        tdsPercentage: rental.tdsPercentage,
+        tdsAmount: rental.tdsAmount,
+        termRevisions: rental.termRevisions || [],
+        existingEntries: rental.ledgerEntries || [],
+        fallbackDisbursedTotal: Number(rental.totalDisbursedToOwner) || 0,
+        strict: false
       });
 
-      const totalCommitment = grossRent * tenureMonths;
-      const remainingPayable = Math.max(0, totalCommitment - totalPaid);
-
       if (!flat.rentalDetails) flat.rentalDetails = {};
-      flat.rentalDetails.startDate = startDate;
-      flat.rentalDetails.endDate = endDate;
+      flat.rentalDetails.applyTds = synced.applyTds;
+      flat.rentalDetails.tdsMode = synced.tdsMode;
+      flat.rentalDetails.tdsPercentage = synced.tdsPercentage;
+      flat.rentalDetails.tdsAmount = synced.tdsAmount;
+      flat.rentalDetails.startDate = synced.startDate;
+      flat.rentalDetails.endDate = synced.endDate;
       flat.rentalDetails.tenureMonths = tenureMonths;
-      flat.rentalDetails.total36MonthCommitment = totalCommitment;
-      flat.rentalDetails.totalDisbursedToOwner = totalPaid;
-      flat.rentalDetails.remainingPayableToOwner = remainingPayable;
-      flat.rentalDetails.ledgerEntries = generatedEntries;
+      flat.rentalDetails.total36MonthCommitment = synced.totalCommitment;
+      flat.rentalDetails.totalDisbursedToOwner = synced.totalPaid;
+      flat.rentalDetails.remainingPayableToOwner = synced.amountOutstanding;
+      flat.rentalDetails.ledgerEntries = synced.ledgerEntries;
       flat.rentalDetails.isRentBackActive = true;
-      flat.tower = flat.tower || 'Tower A'; // Fix: targetTower was undefined here
+      flat.tower = flat.tower || 'Tower A';
       flat.takenForRental = true;
 
       await flat.save();
@@ -2158,62 +1965,35 @@ export const uploadLedgerExcelAndGenerate = async (req, res) => {
         row.tenureMonths || row['Tenure (Months)'] || row['Tenure'] || row['Tenure in Months'] || flat.rentalDetails?.tenureMonths || 36
       ) || 36;
 
-      // Check for Net Rental Amount vs Gross Rent
-      let netRent = Number(
+      const rawNetRent = Number(
         row.netAmount || row['Net Rental Amount'] || row['Net Rent'] || row['Net Amount'] || row['Monthly Net Rent'] || 0
       );
-      let grossRent = Number(
+      const rawGrossRent = Number(
         row.rentAmount || row['Rent Amount'] || row['Gross Rent'] || row['Monthly Gross Rent'] || flat.rentalDetails?.guaranteedMonthlyRent || 0
       );
 
       const rawTds = String(row.applyTds || row['TDS Applied'] || row['Apply TDS'] || row['TDS'] || '').trim().toLowerCase();
-      const applyTds = !['no', 'false', '0', '0%'].includes(rawTds);
+      const rawApplyTds = !['no', 'false', '0', '0%'].includes(rawTds);
 
       const rawTdsAmount = row.tdsAmount ?? row['TDS Amount'] ?? row['TDS (Amount)'] ?? row['TDS (₹)'] ?? row['TDS Value'] ?? row['TDS Deducted'] ?? row['TDS Amt'];
       const rawTdsPercent = row.tdsPercentage ?? row['TDS %'] ?? row['TDS Percentage'] ?? row['TDS Rate'] ?? row.tdsPercent;
 
-      let tdsMode = 'percentage';
-      let tdsPercentage = 10;
-      let tdsAmount = 0;
+      let parsedTdsMode = 'percentage';
+      let parsedTdsPercent = 10;
+      let parsedTdsAmount;
 
-      if (!applyTds) {
-        tdsPercentage = 0;
-        tdsAmount = 0;
+      if (!rawApplyTds) {
+        parsedTdsPercent = 0;
+        parsedTdsAmount = 0;
       } else if (rawTdsAmount !== undefined && rawTdsAmount !== '' && !isNaN(Number(rawTdsAmount)) && Number(rawTdsAmount) > 0) {
-        tdsMode = 'amount';
-        tdsAmount = Math.max(0, Number(rawTdsAmount));
+        parsedTdsMode = 'amount';
+        parsedTdsAmount = Number(rawTdsAmount);
       } else if (rawTdsPercent !== undefined && rawTdsPercent !== '') {
-        tdsMode = 'percentage';
         const cleanPct = String(rawTdsPercent).replace(/%/g, '').trim();
-        tdsPercentage = !isNaN(Number(cleanPct)) ? Number(cleanPct) : 10;
+        parsedTdsPercent = !isNaN(Number(cleanPct)) ? Number(cleanPct) : 10;
       } else if (rawTds && rawTds.includes('%')) {
         const cleanPct = rawTds.replace(/%/g, '').trim();
-        tdsPercentage = !isNaN(Number(cleanPct)) ? Number(cleanPct) : 10;
-      }
-
-      // Reconcile Gross vs Net and TDS Amount / Percentage
-      if (netRent > 0 && grossRent <= 0) {
-        if (tdsMode === 'amount') {
-          grossRent = netRent + tdsAmount;
-          tdsPercentage = grossRent > 0 ? Number(((tdsAmount / grossRent) * 100).toFixed(2)) : 0;
-        } else {
-          grossRent = applyTds ? Math.round(netRent / (1 - (tdsPercentage / 100) || 0.9)) : netRent;
-          tdsAmount = applyTds ? grossRent - netRent : 0;
-        }
-      } else if (grossRent > 0 && netRent <= 0) {
-        if (tdsMode === 'amount') {
-          tdsPercentage = grossRent > 0 ? Number(((tdsAmount / grossRent) * 100).toFixed(2)) : 0;
-        } else {
-          tdsAmount = applyTds ? Math.round(grossRent * (tdsPercentage / 100)) : 0;
-        }
-        netRent = grossRent - tdsAmount;
-      } else if (grossRent > 0 && netRent > 0) {
-        if (applyTds && tdsAmount === 0) {
-          tdsAmount = Math.max(0, grossRent - netRent);
-          if (tdsMode === 'amount') {
-            tdsPercentage = grossRent > 0 ? Number(((tdsAmount / grossRent) * 100).toFixed(2)) : 0;
-          }
-        }
+        parsedTdsPercent = !isNaN(Number(cleanPct)) ? Number(cleanPct) : 10;
       }
 
       const totalPaid = Number(
@@ -2222,36 +2002,37 @@ export const uploadLedgerExcelAndGenerate = async (req, res) => {
 
       const registryDateStr = row.registryDate || row['Registry Date'] || row['MOU Date'] || flat.rentalDetails?.mouDate || null;
       const startDateStr = row.startDate || row['Payment Starting Date'] || row['Start Date'] || registryDateStr || flat.rentalDetails?.startDate;
+      const startDate = parseAnyDate(startDateStr) || new Date();
 
-      const startDate = startDateStr ? new Date(startDateStr) : new Date();
-      const endDate = calculateEndDate(startDate, tenureMonths);
+      let reconciledRent;
+      let uploadSchedule;
+      try {
+        reconciledRent = reconcileUploadedRent({
+          grossRent: rawGrossRent,
+          netRent: rawNetRent,
+          applyTds: rawApplyTds,
+          tdsMode: parsedTdsMode,
+          tdsPercentage: parsedTdsPercent,
+          tdsAmount: parsedTdsAmount
+        });
 
-      // Perform month calculations (without TDS)
-      const monthlyGross = grossRent > 0 ? grossRent : 1;
-      const paidMonthsCount = Math.min(tenureMonths, Math.round(totalPaid / monthlyGross));
-      const remainderPaid = totalPaid % monthlyGross;
-      const totalCommitmentGross = tenureMonths * monthlyGross;
-      const outstandingCalculated = Math.max(0, totalCommitmentGross - totalPaid);
-
-      // If user provided outstanding, we can also record it or use calculated
-      const providedOutstanding = Number(row.amountOutstanding || row['Amount Outstanding'] || row['Outstanding'] || row['Balance']);
-      const finalOutstanding = !isNaN(providedOutstanding) && providedOutstanding >= 0 ? providedOutstanding : outstandingCalculated;
-
-      // Generate complete month-by-month passbook array
-      const generatedEntries = generatePassbookEntries({
-        flatNumber: flat.flatNumber,
-        startDate,
-        tenureMonths,
-        grossRent,
-        applyTds,
-        tdsMode,
-        tdsPercentage,
-        tdsAmount,
-        netRent,
-        totalPaid,
-        dueDayOfMonth: Number(flat.rentalDetails?.dueDayOfMonth || 25),
-        existingEntries: []
-      });
+        uploadSchedule = buildRentalScheduleAndSummary({
+          flatNumber: flat.flatNumber,
+          startDate,
+          tenureMonths,
+          dueDayOfMonth: Number(flat.rentalDetails?.dueDayOfMonth || 25),
+          guaranteedMonthlyRent: reconciledRent.grossRent,
+          applyTds: reconciledRent.applyTds,
+          tdsMode: reconciledRent.tdsMode,
+          tdsPercentage: reconciledRent.tdsPercentage,
+          tdsAmount: reconciledRent.tdsAmount,
+          overrideTotalPaid: totalPaid,
+          strict: true
+        });
+      } catch (validationErr) {
+        errors.push(`Row ${i + 1} (${flat.flatNumber}): ${validationErr.message}`);
+        continue;
+      }
 
       // Update owner name if provided
       if (ownerName && (!flat.currentOwner?.name || flat.currentOwner.name === 'Unassigned')) {
@@ -2262,19 +2043,19 @@ export const uploadLedgerExcelAndGenerate = async (req, res) => {
       // Save into flat rentalDetails
       if (!flat.rentalDetails) flat.rentalDetails = {};
       flat.rentalDetails.isRentBackActive = true;
-      flat.rentalDetails.guaranteedMonthlyRent = grossRent;
-      flat.rentalDetails.applyTds = applyTds;
-      flat.rentalDetails.tdsMode = tdsMode;
-      flat.rentalDetails.tdsPercentage = tdsPercentage;
-      flat.rentalDetails.tdsAmount = tdsAmount;
-      flat.rentalDetails.startDate = startDate;
-      flat.rentalDetails.endDate = endDate;
+      flat.rentalDetails.guaranteedMonthlyRent = reconciledRent.grossRent;
+      flat.rentalDetails.applyTds = reconciledRent.applyTds;
+      flat.rentalDetails.tdsMode = reconciledRent.tdsMode;
+      flat.rentalDetails.tdsPercentage = reconciledRent.tdsPercentage;
+      flat.rentalDetails.tdsAmount = reconciledRent.tdsAmount;
+      flat.rentalDetails.startDate = uploadSchedule.startDate;
+      flat.rentalDetails.endDate = uploadSchedule.endDate;
       flat.rentalDetails.tenureMonths = tenureMonths;
-      flat.rentalDetails.total36MonthCommitment = totalCommitmentGross;
-      flat.rentalDetails.totalDisbursedToOwner = totalPaid;
-      flat.rentalDetails.remainingPayableToOwner = finalOutstanding;
-      flat.rentalDetails.ledgerEntries = generatedEntries;
-      flat.tower = targetTower;
+      flat.rentalDetails.total36MonthCommitment = uploadSchedule.totalCommitment;
+      flat.rentalDetails.totalDisbursedToOwner = uploadSchedule.totalPaid;
+      flat.rentalDetails.remainingPayableToOwner = uploadSchedule.amountOutstanding;
+      flat.rentalDetails.ledgerEntries = uploadSchedule.ledgerEntries;
+      flat.tower = flat.tower || (/^[Bb][\s\-_]/.test(flat.flatNumber) ? 'Tower B' : /^[Cc][\s\-_]/.test(flat.flatNumber) ? 'Tower C' : /^[Ee][\s\-_]/.test(flat.flatNumber) ? 'Tower E' : /^[Jj][\s\-_]/.test(flat.flatNumber) ? 'Tower J' : 'Tower A');
       flat.takenForRental = true;
 
       if (flat.status === 'available') {
@@ -2288,11 +2069,12 @@ export const uploadLedgerExcelAndGenerate = async (req, res) => {
         flatNumber: flat.flatNumber,
         ownerName: flat.currentOwner?.name || ownerName,
         tenureMonths,
-        monthlyNetRent: netRent,
-        totalPaid,
-        paidMonthsCount,
-        remainderPaid,
-        outstanding: finalOutstanding
+        monthlyGrossRent: reconciledRent.grossRent,
+        monthlyNetRent: reconciledRent.netRent,
+        totalPaid: uploadSchedule.totalPaid,
+        paidMonthsCount: uploadSchedule.paidMonthsCount,
+        remainderPaid: 0,
+        outstanding: uploadSchedule.amountOutstanding
       });
     }
 
@@ -2331,35 +2113,39 @@ export const updatePassbookEntry = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Flat not found' });
     }
 
-    const entries = flat.rentalDetails?.ledgerEntries || [];
-    const entry = entries.find((e) => e.monthIndex === Number(monthIndex));
+    const rental = flat.rentalDetails || {};
+    const updated = updatePassbookMonthStatus({
+      flatNumber: flat.flatNumber,
+      startDate: rental.startDate || rental.mouDate || new Date(),
+      tenureMonths: Number(rental.tenureMonths || 36),
+      dueDayOfMonth: Number(rental.dueDayOfMonth || 25),
+      guaranteedMonthlyRent: Number(rental.guaranteedMonthlyRent || 0),
+      applyTds: rental.applyTds !== false,
+      tdsMode: rental.tdsMode || 'percentage',
+      tdsPercentage: rental.tdsPercentage,
+      tdsAmount: rental.tdsAmount,
+      termRevisions: rental.termRevisions || [],
+      existingEntries: rental.ledgerEntries || [],
+      fallbackDisbursedTotal: Number(rental.totalDisbursedToOwner) || 0,
+      monthIndex,
+      status,
+      paymentDate,
+      paymentMode,
+      referenceNumber,
+      remarks
+    });
 
-    if (!entry) {
-      return res.status(404).json({ success: false, message: `Passbook entry for month ${monthIndex} not found` });
-    }
-
-    entry.status = status;
-    entry.paymentDate = paymentDate ? new Date(paymentDate) : new Date();
-    if (paymentMode) entry.paymentMode = paymentMode;
-    if (referenceNumber) entry.referenceNumber = referenceNumber;
-    if (remarks) entry.remarks = remarks;
-
-    // Recalculate totals
-    const paidSum = entries
-      .filter((e) => e.status === 'paid')
-      .reduce((sum, e) => sum + (e.netAmountPaid || 0), 0);
-
-    flat.rentalDetails.totalDisbursedToOwner = paidSum;
-    const tenureMonths = flat.rentalDetails.tenureMonths || 36;
-    const grossRent = Number(flat.rentalDetails.guaranteedMonthlyRent || 0);
-    const totalCommitment = tenureMonths * grossRent;
-    flat.rentalDetails.total36MonthCommitment = totalCommitment;
-    flat.rentalDetails.remainingPayableToOwner = Math.max(0, totalCommitment - paidSum);
+    if (!flat.rentalDetails) flat.rentalDetails = {};
+    flat.rentalDetails.total36MonthCommitment = updated.totalCommitment;
+    flat.rentalDetails.totalDisbursedToOwner = updated.totalPaid;
+    flat.rentalDetails.remainingPayableToOwner = updated.amountOutstanding;
+    flat.rentalDetails.ledgerEntries = updated.ledgerEntries;
 
     await flat.save();
 
     if (apiCache) {
       apiCache.invalidatePrefix('flats');
+      apiCache.invalidatePrefix('reports');
     }
 
     return res.status(200).json({
@@ -2369,7 +2155,7 @@ export const updatePassbookEntry = async (req, res) => {
     });
   } catch (error) {
     console.error('Error updating passbook entry:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(error.statusCode || 500).json({ success: false, code: error.code, message: error.message });
   }
 };
 

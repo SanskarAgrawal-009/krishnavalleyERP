@@ -25,6 +25,12 @@ const FlatSchema = new mongoose.Schema(
       index: true,
     },
 
+    tower: {
+      type: String,
+      trim: true,
+      index: true,
+    },
+
     floor: {
       type: Number,
       required: true,
