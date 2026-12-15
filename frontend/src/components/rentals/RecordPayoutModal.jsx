@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { X, Receipt, CheckCircle } from 'lucide-react';
 import { rentalService } from '../../services/rentalService.js';
 import { useToast } from '../../context/ToastContext.jsx';
+import { computeTdsBreakdown, validateFullMonthGrossAmount } from '../../utils/rentalCalculations.js';
 
 export const RecordPayoutModal = ({ isOpen, onClose, rental, onUpdated }) => {
   const toast = useToast();
@@ -17,7 +18,7 @@ export const RecordPayoutModal = ({ isOpen, onClose, rental, onUpdated }) => {
 
   useEffect(() => {
     if (rental) {
-      const defaultAmt = rental.netAmount || rental.rentAmount || 31000;
+      const defaultAmt = Number(rental.rentAmount || 0) || 31000;
       setForm({
         amount: defaultAmt,
         paymentDate: new Date().toISOString().split('T')[0],
@@ -31,14 +32,37 @@ export const RecordPayoutModal = ({ isOpen, onClose, rental, onUpdated }) => {
   if (!isOpen || !rental) return null;
 
   const formatINR = (val) => `₹${Number(val || 0).toLocaleString('en-IN')}`;
+  const monthlyGross = Number(rental.rentAmount || 0);
+  const tdsBreakdown = computeTdsBreakdown({
+    grossRent: monthlyGross,
+    applyTds: rental.applyTds !== false,
+    tdsMode: rental.tdsMode || 'percentage',
+    tdsPercentage: rental.tdsPercentage,
+    tdsAmount: rental.tdsAmount
+  });
+  const payoutValidation = validateFullMonthGrossAmount({
+    amount: form.amount,
+    monthlyGross,
+    maxAllowed: Number(rental.amountOutstanding ?? 0),
+    allowZero: false,
+    label: 'Payout Amount'
+  });
+  const monthsCovered = payoutValidation.valid ? payoutValidation.monthsCount : 0;
+  const computedNetBankPayout = monthsCovered * tdsBreakdown.netRent;
+  const computedTdsDeducted = monthsCovered * tdsBreakdown.tdsAmount;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (!payoutValidation.valid) {
+      toast.showError(payoutValidation.error);
+      return;
+    }
     setSaving(true);
     try {
       const res = await rentalService.recordRentalPayout(rental._id, form);
       if (res.success) {
         toast.showSuccess(res.message || 'Payout recorded successfully');
+        window.dispatchEvent(new CustomEvent('rentalsUpdated'));
         if (onUpdated) onUpdated();
         onClose();
       } else {
@@ -130,16 +154,17 @@ export const RecordPayoutModal = ({ isOpen, onClose, rental, onUpdated }) => {
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
           
           {/* Card: Payout Amount */}
-          <div className="form-card-box">
+          <div className="form-card-box" style={!payoutValidation.valid ? { borderColor: '#fca5a5' } : undefined}>
             <div className="form-card-prompt">
-              <span>Payout disbursement amount</span>
-              <span className="form-card-badge">Net Payout</span>
+              <span>Gross payout settlement amount</span>
+              <span className="form-card-badge">Full Months Only (Before TDS)</span>
             </div>
             <div className="form-card-input-row">
               <span style={{ color: '#64748b', fontWeight: '600', fontSize: '1.05rem' }}>₹</span>
               <input
                 type="number"
-                min="1"
+                min={monthlyGross || 1}
+                step={monthlyGross || 1}
                 required
                 className="form-card-input"
                 style={{ fontSize: '1.1rem', fontWeight: '700' }}
@@ -147,6 +172,16 @@ export const RecordPayoutModal = ({ isOpen, onClose, rental, onUpdated }) => {
                 onChange={(e) => setForm({ ...form, amount: Number(e.target.value) })}
               />
             </div>
+            {payoutValidation.valid ? (
+              <div style={{ marginTop: '8px', fontSize: '0.74rem', color: '#17652f', display: 'flex', justifyContent: 'space-between', fontWeight: '600' }}>
+                <span>Covers {monthsCovered} month{monthsCovered > 1 ? 's' : ''} @ {formatINR(monthlyGross)}/mo</span>
+                <span>Net to Owner: {formatINR(computedNetBankPayout)} (TDS {formatINR(computedTdsDeducted)})</span>
+              </div>
+            ) : (
+              <div style={{ marginTop: '8px', fontSize: '0.74rem', color: '#dc2626', fontWeight: '600' }}>
+                {payoutValidation.error}
+              </div>
+            )}
           </div>
 
           {/* Row: Date + Mode */}

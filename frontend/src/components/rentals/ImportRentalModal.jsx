@@ -3,6 +3,7 @@ import * as XLSX from 'xlsx';
 import { Modal } from '../common/Modal.jsx';
 import { LoadingButton } from '../common/LoadingButton.jsx';
 import { rentalService } from '../../services/rentalService.js';
+import { addMonthsClampedISO, computeTdsBreakdown, validateFullMonthGrossAmount } from '../../utils/rentalCalculations.js';
 import {
   FileSpreadsheet,
   Upload,
@@ -74,13 +75,10 @@ export const ImportRentalModal = ({
     return s;
   };
 
-  // Helper: Calculate Ending Date
+  // Helper: Calculate Ending Date (UTC clamped, no Feb-skip)
   const calculateEndingDate = (startStr, months) => {
-    if (!startStr) return '—';
-    const d = new Date(startStr);
-    if (isNaN(d.getTime())) return '—';
-    d.setMonth(d.getMonth() + Number(months || 36));
-    return d.toISOString().slice(0, 10);
+    const iso = addMonthsClampedISO(startStr, months || 36);
+    return iso || '—';
   };
 
   // 1. Download Sample Excel Template matching user's columns
@@ -212,10 +210,26 @@ export const ImportRentalModal = ({
             tdsAmt = Math.round(rent * 0.1);
           }
 
-          const net = rent - tdsAmt;
+          const tdsInfo = computeTdsBreakdown({
+            grossRent: rent,
+            applyTds,
+            tdsMode,
+            tdsPercentage,
+            tdsAmount: tdsAmt
+          });
+          tdsAmt = tdsInfo.tdsAmount;
+          tdsPercentage = tdsInfo.tdsPercentage;
+          const net = tdsInfo.netRent;
           const tenure = Number(r['Tenure (Months)'] || r.tenureMonths || r.tenure || 36) || 36;
           const totalCommitment = rent * tenure;
           const paid = Number(r['Total Paid'] || r.totalPaid || 0) || 0;
+          const paidCheck = validateFullMonthGrossAmount({
+            amount: paid,
+            monthlyGross: rent,
+            maxAllowed: totalCommitment,
+            allowZero: true,
+            label: 'Total Paid'
+          });
           const outstanding = Math.max(0, totalCommitment - paid);
           const endDate = calculateEndingDate(startDate, tenure);
 
@@ -237,7 +251,8 @@ export const ImportRentalModal = ({
             totalCommitment,
             totalPaid: paid,
             outstanding,
-            isValid: Boolean(flatNum && owner && rent > 0)
+            validationError: paidCheck.valid ? '' : paidCheck.error,
+            isValid: Boolean(flatNum && owner && rent > 0 && paidCheck.valid)
           };
         });
 

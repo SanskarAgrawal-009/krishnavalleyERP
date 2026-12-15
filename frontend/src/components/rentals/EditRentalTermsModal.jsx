@@ -26,6 +26,7 @@ import {
 import { rentalService } from '../../services/rentalService.js';
 import { useToast } from '../../context/ToastContext.jsx';
 import { getFileUrl } from '../../services/api.js';
+import { addMonthsClampedISO, computeTdsBreakdown, validateFullMonthGrossAmount } from '../../utils/rentalCalculations.js';
 
 // Step configuration
 const STEPS = [
@@ -119,15 +120,7 @@ export const EditRentalTermsModal = ({ isOpen, onClose, rental, onUpdated }) => 
   };
 
   const calculateAutoEndDate = (startStr, months) => {
-    const parsed = parseAnyDate(startStr);
-    if (!parsed) return '';
-    const d = new Date(parsed);
-    d.setMonth(d.getMonth() + Number(months || 36));
-    try {
-      return d.toISOString().split('T')[0];
-    } catch {
-      return '';
-    }
+    return addMonthsClampedISO(startStr, months || 36);
   };
 
   const getMonthYearFromDate = (d) => {
@@ -182,9 +175,14 @@ export const EditRentalTermsModal = ({ isOpen, onClose, rental, onUpdated }) => 
       const isApplyTds = rental.applyTds !== false;
       const initialMode = rental.tdsMode || 'percentage';
       const initialPct = Number(rental.tdsPercentage ?? 10);
-      const initialAmt = (rental.tdsAmount !== undefined && Number(rental.tdsAmount) > 0)
-        ? Number(rental.tdsAmount)
-        : Math.round(gRent * (initialPct / 100));
+      const initialTds = computeTdsBreakdown({
+        grossRent: gRent,
+        applyTds: isApplyTds,
+        tdsMode: initialMode,
+        tdsPercentage: initialPct,
+        tdsAmount: rental.tdsAmount
+      });
+      const initialAmt = initialTds.tdsAmount;
 
       setForm({
         ownerName: rental.ownerName && rental.ownerName !== 'Unassigned' ? rental.ownerName : '',
@@ -317,37 +315,28 @@ export const EditRentalTermsModal = ({ isOpen, onClose, rental, onUpdated }) => 
 
   // Previous Terms Snapshot
   const prevGross = Number(rental.rentAmount || rental.guaranteedMonthlyRent || 0);
-  const prevApplyTds = rental.applyTds !== false;
-  const prevTdsMode = rental.tdsMode || 'percentage';
-  let prevTdsPct = Number(rental.tdsPercentage ?? 10);
-  let prevTdsAmt = 0;
-  if (prevApplyTds) {
-    if (prevTdsMode === 'amount' && rental.tdsAmount !== undefined && Number(rental.tdsAmount) > 0) {
-      prevTdsAmt = Number(rental.tdsAmount);
-      prevTdsPct = prevGross > 0 ? Number(((prevTdsAmt / prevGross) * 100).toFixed(2)) : 0;
-    } else {
-      prevTdsAmt = Math.round(prevGross * (prevTdsPct / 100));
-    }
-  }
-  const prevNet = prevGross - prevTdsAmt;
-  const prevTenure = Number(rental.tenureMonths || 36);
+  const prevTdsInfo = computeTdsBreakdown({
+    grossRent: prevGross,
+    applyTds: rental.applyTds !== false,
+    tdsMode: rental.tdsMode || 'percentage',
+    tdsPercentage: rental.tdsPercentage,
+    tdsAmount: rental.tdsAmount
+  });
+  const prevNet = prevTdsInfo.netRent;
   const totalPaid = Number(form.totalPaid !== undefined ? form.totalPaid : (rental.totalPaid || 0));
 
   // New Terms Live Auto-Calculations
   const newGross = Number(form.guaranteedMonthlyRent) || 0;
-  let newTdsAmt = 0;
-  let newTdsPct = 0;
-
-  if (form.applyTds) {
-    if (form.tdsMode === 'amount') {
-      newTdsAmt = Math.max(0, Number(form.tdsAmount) || 0);
-      newTdsPct = newGross > 0 ? Number(((newTdsAmt / newGross) * 100).toFixed(2)) : 0;
-    } else {
-      newTdsPct = Math.max(0, Number(form.tdsPercentage) || 0);
-      newTdsAmt = Math.round(newGross * (newTdsPct / 100));
-    }
-  }
-  const newNet = newGross - newTdsAmt;
+  const newTdsInfo = computeTdsBreakdown({
+    grossRent: newGross,
+    applyTds: form.applyTds,
+    tdsMode: form.tdsMode,
+    tdsPercentage: form.tdsPercentage,
+    tdsAmount: form.tdsAmount
+  });
+  const newTdsAmt = newTdsInfo.tdsAmount;
+  const newTdsPct = newTdsInfo.tdsPercentage;
+  const newNet = newTdsInfo.netRent;
   const newTenure = Math.max(1, Number(form.tenureMonths || 36));
 
   // Compute live ending date
@@ -393,6 +382,13 @@ export const EditRentalTermsModal = ({ isOpen, onClose, rental, onUpdated }) => 
   }
 
   const outstandingBalance = Math.max(0, totalCommitment - totalPaid);
+  const totalPaidCheck = validateFullMonthGrossAmount({
+    amount: totalPaid,
+    monthlyGross: priorMonthsCount > 0 && prevGross > 0 ? prevGross : newGross,
+    maxAllowed: totalCommitment,
+    allowZero: true,
+    label: 'Total Paid'
+  });
 
   const formatINR = (val) => `₹${Number(val || 0).toLocaleString('en-IN')}`;
 
@@ -415,6 +411,10 @@ export const EditRentalTermsModal = ({ isOpen, onClose, rental, onUpdated }) => 
 
   const handleSubmit = async (e) => {
     if (e) e.preventDefault();
+    if (!totalPaidCheck.valid) {
+      toast.showError(totalPaidCheck.error);
+      return;
+    }
     setSaving(true);
     try {
       const res = await rentalService.updateRentalTerms(rental._id, form);
@@ -422,6 +422,7 @@ export const EditRentalTermsModal = ({ isOpen, onClose, rental, onUpdated }) => 
         toast.showSuccess(
           `Rental terms updated for Flat ${rental.flatNumber} effective from ${formatMonthYearLabel(form.effectiveMonthYear)}!`
         );
+        window.dispatchEvent(new CustomEvent('rentalsUpdated'));
         if (onUpdated) onUpdated();
         onClose();
       } else {
@@ -654,6 +655,11 @@ export const EditRentalTermsModal = ({ isOpen, onClose, rental, onUpdated }) => 
               {registryDoc?.fileName || 'Sale deed, registry receipt or registration proof'}
             </div>
           </div>
+          {!totalPaidCheck.valid && (
+            <span style={{ display: 'block', marginTop: '4px', fontSize: '0.72rem', color: '#dc2626', fontWeight: '600' }}>
+              {totalPaidCheck.error}
+            </span>
+          )}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -753,7 +759,7 @@ export const EditRentalTermsModal = ({ isOpen, onClose, rental, onUpdated }) => 
               const val = e.target.value === '' ? '' : Number(e.target.value);
               const updated = { ...form, guaranteedMonthlyRent: val };
               if (form.tdsMode === 'percentage' && val) {
-                updated.tdsAmount = Math.round(val * (Number(form.tdsPercentage || 10) / 100));
+                updated.tdsAmount = Math.round(val * (Number(form.tdsPercentage ?? 10) / 100));
               }
               setForm(updated);
             }}
@@ -1021,6 +1027,11 @@ export const EditRentalTermsModal = ({ isOpen, onClose, rental, onUpdated }) => 
               onBlur={(e) => { e.target.style.borderColor = '#e2e8f0'; e.target.style.boxShadow = 'none'; }}
             />
           </div>
+          {!totalPaidCheck.valid && (
+            <span style={{ display: 'block', marginTop: '4px', fontSize: '0.72rem', color: '#dc2626', fontWeight: '600' }}>
+              {totalPaidCheck.error}
+            </span>
+          )}
         </div>
       </div>
 
@@ -1060,6 +1071,11 @@ export const EditRentalTermsModal = ({ isOpen, onClose, rental, onUpdated }) => 
               }}
             >Current Month</button>
           </div>
+          {!totalPaidCheck.valid && (
+            <span style={{ display: 'block', marginTop: '4px', fontSize: '0.72rem', color: '#dc2626', fontWeight: '600' }}>
+              {totalPaidCheck.error}
+            </span>
+          )}
         </div>
 
         <input
@@ -1155,16 +1171,16 @@ export const EditRentalTermsModal = ({ isOpen, onClose, rental, onUpdated }) => 
             fontSize: '0.75rem', color: '#001a41', flexWrap: 'wrap',
           }}>
             <div>
-              <span style={{ fontWeight: '600' }}>Prior Period:</span> {priorMonthsCount} mos @ {formatINR(prevNet)} = <strong>{formatINR(priorMonthsCount * prevNet)}</strong>
+              <span style={{ fontWeight: '600' }}>Prior Period:</span> {priorMonthsCount} mos @ {formatINR(prevGross)} = <strong>{formatINR(priorMonthsCount * prevGross)}</strong>
             </div>
             <ArrowRight size={14} color="#17652f" />
             <div>
-              <span style={{ fontWeight: '600' }}>New Period ({formatMonthYearLabel(form.effectiveMonthYear)}):</span> {newMonthsCount} mos @ {formatINR(newNet)} = <strong>{formatINR(newMonthsCount * newNet)}</strong>
+              <span style={{ fontWeight: '600' }}>New Period ({formatMonthYearLabel(form.effectiveMonthYear)}):</span> {newMonthsCount} mos @ {formatINR(newGross)} = <strong>{formatINR(newMonthsCount * newGross)}</strong>
             </div>
           </div>
         ) : (
           <div style={{ fontSize: '0.78rem', color: '#17652f', fontWeight: '600' }}>
-            Applied uniformly across entire {newTenure} months tenure @ {formatINR(newNet)} Net / month.
+            Applied uniformly across entire {newTenure} months tenure @ {formatINR(newGross)} Gross ({formatINR(newNet)} Net) / month.
           </div>
         )}
 
@@ -1186,6 +1202,11 @@ export const EditRentalTermsModal = ({ isOpen, onClose, rental, onUpdated }) => 
             </span>
             <span style={{ fontSize: '0.66rem', color: '#64748b', display: 'block', marginTop: '2px' }}>Remaining liability</span>
           </div>
+          {!totalPaidCheck.valid && (
+            <span style={{ display: 'block', marginTop: '4px', fontSize: '0.72rem', color: '#dc2626', fontWeight: '600' }}>
+              {totalPaidCheck.error}
+            </span>
+          )}
         </div>
       </div>
 

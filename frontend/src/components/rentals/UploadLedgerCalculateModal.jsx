@@ -14,6 +14,7 @@ import {
 import * as XLSX from 'xlsx';
 import { rentalService } from '../../services/rentalService.js';
 import { useToast } from '../../context/ToastContext.jsx';
+import { computeTdsBreakdown, validateFullMonthGrossAmount } from '../../utils/rentalCalculations.js';
 
 export const UploadLedgerCalculateModal = ({ isOpen, onClose, onSuccess }) => {
   const toast = useToast();
@@ -172,38 +173,50 @@ export const UploadLedgerCalculateModal = ({ isOpen, onClose, onSuccess }) => {
           }
 
           if (netRent > 0 && grossRent <= 0) {
-            if (tdsMode === 'amount') {
+            if (!applyTds) {
+              grossRent = netRent;
+              tdsAmt = 0;
+            } else if (tdsMode === 'amount') {
               grossRent = netRent + tdsAmt;
               tdsPercentage = grossRent > 0 ? Number(((tdsAmt / grossRent) * 100).toFixed(2)) : 0;
             } else {
-              grossRent = applyTds ? Math.round(netRent / (1 - (tdsPercentage / 100) || 0.9)) : netRent;
-              tdsAmt = applyTds ? grossRent - netRent : 0;
-            }
-          } else if (grossRent > 0 && netRent <= 0) {
-            if (tdsMode === 'amount') {
-              tdsPercentage = grossRent > 0 ? Number(((tdsAmt / grossRent) * 100).toFixed(2)) : 0;
-            } else {
-              tdsAmt = applyTds ? Math.round(grossRent * (tdsPercentage / 100)) : 0;
-            }
-            netRent = grossRent - tdsAmt;
-          } else if (grossRent > 0 && netRent > 0) {
-            if (applyTds && tdsAmt === 0) {
+              const factor = 1 - tdsPercentage / 100;
+              grossRent = factor > 0 ? Math.round(netRent / factor) : netRent;
               tdsAmt = Math.max(0, grossRent - netRent);
-              if (tdsMode === 'amount') {
-                tdsPercentage = grossRent > 0 ? Number(((tdsAmt / grossRent) * 100).toFixed(2)) : 0;
-              }
             }
+          } else {
+            const tdsInfo = computeTdsBreakdown({
+              grossRent,
+              applyTds,
+              tdsMode,
+              tdsPercentage,
+              tdsAmount: tdsMode === 'amount'
+                ? tdsAmt
+                : (grossRent > 0 && netRent > 0 && applyTds && rawTdsAmount === undefined && rawTdsPercent === undefined
+                  ? Math.max(0, grossRent - netRent)
+                  : tdsAmt)
+            });
+            grossRent = tdsInfo.grossRent;
+            tdsAmt = tdsInfo.tdsAmount;
+            tdsPercentage = tdsInfo.tdsPercentage;
+            netRent = tdsInfo.netRent;
           }
 
           const totalPaid = Number(
             row.totalPaid || row['Total Paid'] || row['Paid'] || row['Total Amount Paid'] || 0
           ) || 0;
 
-          const monthlyGross = grossRent > 0 ? grossRent : 1;
-          const paidMonths = Math.min(tenure, Math.round(totalPaid / monthlyGross));
-          const remainderPaid = totalPaid % monthlyGross;
-          const remainingMonths = Math.max(0, tenure - paidMonths);
+          const monthlyGross = grossRent > 0 ? grossRent : 0;
           const totalCommitment = tenure * monthlyGross;
+          const validation = validateFullMonthGrossAmount({
+            amount: totalPaid,
+            monthlyGross,
+            maxAllowed: totalCommitment,
+            allowZero: true,
+            label: 'Total Paid'
+          });
+          const paidMonths = validation.valid ? validation.monthsCount : (monthlyGross > 0 ? Math.floor(totalPaid / monthlyGross) : 0);
+          const remainingMonths = Math.max(0, tenure - paidMonths);
           const outstandingCalculated = Math.max(0, totalCommitment - totalPaid);
 
           const providedOutstanding = Number(row.amountOutstanding || row['Amount Outstanding'] || row['Outstanding']);
@@ -226,12 +239,12 @@ export const UploadLedgerCalculateModal = ({ isOpen, onClose, onSuccess }) => {
             tdsAmount: tdsAmt,
             totalPaid,
             paidMonths,
-            remainderPaid,
             remainingMonths,
             totalCommitment,
             outstanding: finalOutstanding,
             startDateStr,
-            isValid: Boolean(flatNumber && (netRent > 0 || grossRent > 0))
+            validationError: validation.valid ? '' : validation.error,
+            isValid: Boolean(flatNumber && monthlyGross > 0 && validation.valid)
           };
         });
 
@@ -269,18 +282,24 @@ export const UploadLedgerCalculateModal = ({ isOpen, onClose, onSuccess }) => {
 
   // 3. Confirm and Submit to Backend
   const handleConfirmAndGenerate = async () => {
-    if (parsedRows.length === 0) return;
+    const validRows = parsedRows.filter((r) => r.isValid);
+    if (validRows.length === 0) {
+      toast.showError('No valid rows found. Fix partial payment or missing rent rows first.');
+      return;
+    }
 
     setSubmitting(true);
     try {
-      const payload = parsedRows.map((r) => ({
+      const payload = validRows.map((r) => ({
         flatNumber: r.flatNumber,
         ownerName: r.ownerName,
         tenureMonths: r.tenure,
         netAmount: r.netRent,
         rentAmount: r.grossRent,
         applyTds: r.applyTds,
+        tdsMode: r.tdsMode,
         tdsPercentage: r.tdsPercentage,
+        tdsAmount: r.tdsAmount,
         totalPaid: r.totalPaid,
         amountOutstanding: r.outstanding,
         startDate: r.startDateStr
@@ -366,7 +385,7 @@ export const UploadLedgerCalculateModal = ({ isOpen, onClose, onSuccess }) => {
                 Upload Passbook Excel & Auto-Calculate Ledgers
               </h2>
               <p style={{ margin: '3px 0 0', fontSize: '0.8rem', color: '#cde4c9' }}>
-                Auto-computes paid months from Total Paid ÷ Net Monthly Rent and generates all paid ledger passbook entries
+                Auto-computes paid months from Total Paid ÷ Monthly Gross Rent (Before TDS) — full-month exact amounts only
               </p>
             </div>
           </div>
@@ -412,7 +431,7 @@ export const UploadLedgerCalculateModal = ({ isOpen, onClose, onSuccess }) => {
                   Smart Month Calculation Formula:
                 </span>
                 <span style={{ fontSize: '0.82rem', color: '#17652f', marginLeft: '6px' }}>
-                  Paid Months = Total Paid ÷ Monthly Net Rent • Remaining months up to Tenure will be scheduled as Upcoming.
+                  Paid Months = Total Paid ÷ Monthly Gross Rent (Before TDS) • Partial/overpayments are rejected cleanly.
                 </span>
               </div>
             </div>
@@ -587,23 +606,24 @@ export const UploadLedgerCalculateModal = ({ isOpen, onClose, onSuccess }) => {
                           {formatINR(row.totalPaid)}
                         </td>
                         <td style={{ padding: '10px 12px' }}>
-                          <span
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              padding: '2px 8px',
-                              borderRadius: '6px',
-                              background: '#e8f2e5',
-                              color: '#17652f',
-                              fontWeight: '600'
-                            }}
-                          >
-                            <CheckCircle2 size={12} /> {row.paidMonths} Months Paid
-                          </span>
-                          {row.remainderPaid > 0 && (
-                            <span style={{ display: 'block', fontSize: '0.7rem', color: '#334155', marginTop: '2px' }}>
-                              + {formatINR(row.remainderPaid)} partial
+                          {row.validationError ? (
+                            <span style={{ fontSize: '0.72rem', color: '#dc2626', fontWeight: '600' }}>
+                              {row.validationError}
+                            </span>
+                          ) : (
+                            <span
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                padding: '2px 8px',
+                                borderRadius: '6px',
+                                background: '#e8f2e5',
+                                color: '#17652f',
+                                fontWeight: '600'
+                              }}
+                            >
+                              <CheckCircle2 size={12} /> {row.paidMonths} Months Paid
                             </span>
                           )}
                         </td>

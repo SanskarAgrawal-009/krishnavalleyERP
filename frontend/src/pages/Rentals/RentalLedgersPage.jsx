@@ -80,6 +80,12 @@ export const RentalLedgersPage = () => {
     fetchLedgers();
   }, [tenureFilter, statusFilter]);
 
+  useEffect(() => {
+    const handleRentalsUpdated = () => fetchLedgers();
+    window.addEventListener('rentalsUpdated', handleRentalsUpdated);
+    return () => window.removeEventListener('rentalsUpdated', handleRentalsUpdated);
+  }, []);
+
   const handleSearchSubmit = (e) => {
     e.preventDefault();
     fetchLedgers();

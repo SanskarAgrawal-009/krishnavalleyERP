@@ -117,13 +117,37 @@ export const PassbookStatementModal = ({ isOpen, onClose, ledger, onRefresh }) =
       if (res.success) {
         toast.showSuccess(`Month ${quickDisburseModal.monthIndex} marked as PAID!`);
         setQuickDisburseModal(null);
+        window.dispatchEvent(new CustomEvent('rentalsUpdated'));
         if (onRefresh) onRefresh();
       } else {
         toast.showError(res.message || 'Failed to update entry');
       }
     } catch (err) {
       console.error('Error updating entry:', err);
-      toast.showError('Server error updating passbook entry');
+      toast.showError(err.message || 'Server error updating passbook entry');
+    }
+  };
+
+  // Revert a paid entry back to due/upcoming
+  const handleRevertPaidEntry = async (entry) => {
+    if (!entry) return;
+    if (!window.confirm(`Revert Month ${entry.monthIndex} payment for Flat ${ledger.flatNumber}? This will decrease Total Paid and update Outstanding Balance everywhere.`)) {
+      return;
+    }
+    try {
+      const res = await rentalService.updatePassbookEntry(ledger.flatId, {
+        monthIndex: entry.monthIndex,
+        status: 'due'
+      });
+      if (res.success) {
+        toast.showSuccess(`Month ${entry.monthIndex} reverted to unpaid.`);
+        window.dispatchEvent(new CustomEvent('rentalsUpdated'));
+        if (onRefresh) onRefresh();
+      } else {
+        toast.showError(res.message || 'Failed to revert entry');
+      }
+    } catch (err) {
+      toast.showError(err.message || 'Server error reverting entry');
     }
   };
 
@@ -545,9 +569,23 @@ export const PassbookStatementModal = ({ isOpen, onClose, ledger, onRefresh }) =
                         Disburse
                       </button>
                     ) : (
-                      <span style={{ fontSize: '0.72rem', color: '#17652f', fontWeight: '700' }}>
-                        Settled
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleRevertPaidEntry(e)}
+                        title="Revert Paid status"
+                        style={{
+                          padding: '3px 8px',
+                          borderRadius: '6px',
+                          border: '1px solid #cbd5e1',
+                          backgroundColor: '#f8fafc',
+                          color: '#475569',
+                          fontSize: '0.72rem',
+                          fontWeight: '600',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        Undo
+                      </button>
                     )}
                   </td>
                 </tr>
@@ -668,7 +706,9 @@ export const PassbookStatementModal = ({ isOpen, onClose, ledger, onRefresh }) =
             </div>
 
             <p style={{ margin: '0 0 16px', fontSize: '0.82rem', color: '#475569' }}>
-              Amount: <strong style={{ color: '#17652f' }}>{formatINR(ledger.netRent)}</strong> for Flat {ledger.flatNumber} ({ledger.ownerName})
+              Gross Rent: <strong style={{ color: '#0f172a' }}>{formatINR(quickDisburseModal.grossAmount ?? ledger.grossRent)}</strong>
+              {' • '}Net Payout: <strong style={{ color: '#17652f' }}>{formatINR(quickDisburseModal.netAmountPaid ?? ledger.netRent)}</strong>
+              {' '}for Flat {ledger.flatNumber} ({ledger.ownerName})
             </p>
 
             <form onSubmit={handleDisburseSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
@@ -746,14 +786,18 @@ export const PassbookStatementModal = ({ isOpen, onClose, ledger, onRefresh }) =
             guaranteedMonthlyRent: ledger.grossRent,
             tenureMonths: ledger.tenureMonths,
             applyTds: ledger.applyTds,
+            tdsMode: ledger.tdsMode,
             tdsPercentage: ledger.tdsPercentage,
+            tdsAmount: ledger.tdsAmount,
             registryDate: ledger.registryDate,
             startDate: ledger.startDate,
+            endDate: ledger.endDate,
             totalPaid: ledger.totalPaid
           }}
           onClose={() => setIsEditTermsOpen(false)}
           onUpdated={() => {
             setIsEditTermsOpen(false);
+            window.dispatchEvent(new CustomEvent('rentalsUpdated'));
             if (onRefresh) onRefresh();
           }}
         />

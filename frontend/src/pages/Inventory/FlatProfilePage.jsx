@@ -6,6 +6,7 @@ import { LoadingButton } from '../../components/common/LoadingButton.jsx';
 import { DetailModalSkeleton } from '../../components/common/SkeletonLoader.jsx';
 import { EmptyState } from '../../components/common/EmptyState.jsx';
 import { useToast } from '../../context/ToastContext.jsx';
+import { computeTdsBreakdown, validateFullMonthGrossAmount } from '../../utils/rentalCalculations.js';
 
 import {
   Home,
@@ -125,15 +126,22 @@ export const FlatProfilePage = () => {
 
   const monthlyRent = rental.guaranteedMonthlyRent || 0;
   const tenureMonths = rental.tenureMonths || 36;
-  const tdsPct = rental.tdsPercentage || 10;
   const applyTds = rental.applyTds !== false;
-  const tdsAmount = applyTds ? Math.round(monthlyRent * (tdsPct / 100)) : 0;
-  const netMonthlyRent = monthlyRent - tdsAmount;
+  const tdsInfo = computeTdsBreakdown({
+    grossRent: monthlyRent,
+    applyTds,
+    tdsMode: rental.tdsMode || 'percentage',
+    tdsPercentage: rental.tdsPercentage,
+    tdsAmount: rental.tdsAmount
+  });
+  const tdsPct = tdsInfo.tdsPercentage;
+  const tdsAmount = tdsInfo.tdsAmount;
+  const netMonthlyRent = tdsInfo.netRent;
 
   const totalCommitment = rental.total36MonthCommitment || (monthlyRent * tenureMonths);
   const totalDisbursed = rental.totalDisbursedToOwner || 0;
   const balancePayable = Math.max(0, totalCommitment - totalDisbursed);
-  const paidMonthsCount = rental.paidMonthsCount ?? (monthlyRent > 0 ? Math.round(totalDisbursed / monthlyRent) : 0);
+  const paidMonthsCount = rental.paidMonthsCount ?? (monthlyRent > 0 ? Math.floor(totalDisbursed / monthlyRent) : 0);
   const outstandingMonthsCount = Math.max(0, tenureMonths - paidMonthsCount);
   const progressPct = rental.progressPercentage ?? (tenureMonths > 0 ? Math.min(100, Math.round((paidMonthsCount / tenureMonths) * 100)) : 0);
 
@@ -215,10 +223,22 @@ export const FlatProfilePage = () => {
 
   const handleSavePayout = async (e) => {
     e.preventDefault();
+    const check = validateFullMonthGrossAmount({
+      amount: payoutForm.amount,
+      monthlyGross: monthlyRent,
+      maxAllowed: balancePayable,
+      allowZero: false,
+      label: 'Payout Amount'
+    });
+    if (!check.valid) {
+      toast.show(check.error, 'error');
+      return;
+    }
     setSavingPayout(true);
     try {
       await projectService.recordRentalPayout(flat._id, payoutForm);
       toast.show(`Payout for Month ${payoutForm.monthIndex} recorded successfully!`, 'success');
+      window.dispatchEvent(new CustomEvent('rentalsUpdated'));
       setIsPayoutModalOpen(false);
       loadFlat();
     } catch (err) {

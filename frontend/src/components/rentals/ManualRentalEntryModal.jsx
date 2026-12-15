@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { rentalService } from '../../services/rentalService.js';
 import { projectService } from '../../services/projectService.js';
+import { addMonthsClampedISO, computeTdsBreakdown, validateFullMonthGrossAmount } from '../../utils/rentalCalculations.js';
 import {
   Building2, Calendar, DollarSign, User, Clock, ShieldCheck,
   CheckCircle2, AlertCircle, Search, Check, X, RefreshCw,
@@ -202,31 +203,31 @@ export const ManualRentalEntryModal = ({
 
   // Auto Calculations
   const grossRent = Math.max(0, Number(rentAmount) || 0);
-  let finalTdsAmount = 0;
-  let effectiveTdsPct = 0;
+  const tdsInfo = computeTdsBreakdown({
+    grossRent,
+    applyTds,
+    tdsMode,
+    tdsPercentage,
+    tdsAmount
+  });
+  const finalTdsAmount = tdsInfo.tdsAmount;
+  const effectiveTdsPct = tdsInfo.tdsPercentage;
+  const netAmount = tdsInfo.netRent;
 
-  if (applyTds) {
-    if (tdsMode === 'amount') {
-      finalTdsAmount = Math.max(0, Number(tdsAmount) || 0);
-      effectiveTdsPct = grossRent > 0 ? Number(((finalTdsAmount / grossRent) * 100).toFixed(2)) : 0;
-    } else {
-      effectiveTdsPct = Math.max(0, Number(tdsPercentage) || 0);
-      finalTdsAmount = Math.round(grossRent * (effectiveTdsPct / 100));
-    }
-  }
-
-  const netAmount = grossRent - finalTdsAmount;
   const tenure = Math.max(1, Number(tenureMonths) || 36);
   const totalCommitment = grossRent * tenure;
   const paid = Math.max(0, Number(totalPaid) || 0);
   const outstandingBalance = Math.max(0, totalCommitment - paid);
+  const totalPaidCheck = validateFullMonthGrossAmount({
+    amount: paid,
+    monthlyGross: grossRent,
+    maxAllowed: totalCommitment,
+    allowZero: true,
+    label: 'Total Paid'
+  });
 
   const calculateEndingDate = (startStr, months) => {
-    if (!startStr) return '—';
-    const d = new Date(startStr);
-    if (isNaN(d.getTime())) return '—';
-    d.setMonth(d.getMonth() + Number(months));
-    return d.toISOString().slice(0, 10);
+    return addMonthsClampedISO(startStr, months) || '—';
   };
 
   const endingDate = calculateEndingDate(startDate, tenure);
@@ -246,7 +247,7 @@ export const ManualRentalEntryModal = ({
       if (flat.rentalDetails.tdsMode) setTdsMode(flat.rentalDetails.tdsMode);
       if (flat.rentalDetails.tdsPercentage !== undefined) setTdsPercentage(flat.rentalDetails.tdsPercentage);
       if (flat.rentalDetails.tdsAmount !== undefined) setTdsAmount(flat.rentalDetails.tdsAmount);
-      else setTdsAmount(Math.round(gRent * (Number(flat.rentalDetails.tdsPercentage || 10) / 100)));
+      else setTdsAmount(Math.round(gRent * (Number(flat.rentalDetails.tdsPercentage ?? 10) / 100)));
     }
     if (flat.rentalDetails?.tenureMonths) setTenureMonths(flat.rentalDetails.tenureMonths);
     if (flat.rentalDetails?.startDate) setStartDate(new Date(flat.rentalDetails.startDate).toISOString().slice(0, 10));
@@ -264,6 +265,11 @@ export const ManualRentalEntryModal = ({
     if (!ownerName.trim()) {
       setErrorMsg('Please enter the owner name.');
       setCurrentStep(2);
+      return;
+    }
+    if (!totalPaidCheck.valid) {
+      setErrorMsg(totalPaidCheck.error);
+      setCurrentStep(4);
       return;
     }
 
@@ -303,6 +309,7 @@ export const ManualRentalEntryModal = ({
           }
         }
         onClose();
+        window.dispatchEvent(new CustomEvent('rentalsUpdated'));
         if (onSuccess) {
           try { onSuccess(); } catch (e) { console.warn('onSuccess callback error:', e); }
         }
@@ -1188,8 +1195,8 @@ export const ManualRentalEntryModal = ({
             <label style={{ ...labelStyle, marginBottom: 0 }}>End Date *</label>
             <button type="button" onClick={() => {
               if (startDate) {
-                const d = new Date(startDate);
-                if (!isNaN(d.getTime())) { d.setMonth(d.getMonth() + Number(tenureMonths || 36)); setEndDate(d.toISOString().slice(0, 10)); }
+                const iso = addMonthsClampedISO(startDate, Number(tenureMonths || 36));
+                if (iso) setEndDate(iso);
               }
             }} style={{
               border: 'none', background: '#e8f2e5', color: '#17652f', fontSize: '0.68rem',
@@ -1212,10 +1219,15 @@ export const ManualRentalEntryModal = ({
           <input
             type="number" min="0" step="1000" value={totalPaid}
             onChange={(e) => setTotalPaid(e.target.value)}
-            style={{ ...inputStyle, paddingLeft: '28px', fontWeight: '700' }}
+            style={{ ...inputStyle, paddingLeft: '28px', fontWeight: '700', ...(!totalPaidCheck.valid ? { borderColor: '#dc2626' } : {}) }}
             onFocus={applyFocus} onBlur={removeFocus}
           />
         </div>
+        {!totalPaidCheck.valid && (
+          <span style={{ display: 'block', marginTop: '4px', fontSize: '0.72rem', color: '#dc2626', fontWeight: '600' }}>
+            {totalPaidCheck.error}
+          </span>
+        )}
       </div>
 
       {/* Financial Summary */}
